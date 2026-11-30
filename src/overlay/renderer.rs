@@ -71,7 +71,9 @@ impl LayeredD2DRenderer {
     fn recreate_dc_target(&self) {
         let props = dc_render_target_props();
         if let Ok(fresh) = unsafe { self.d2d_factory.CreateDCRenderTarget(&props) } {
-            *self.dc_target.borrow_mut() = fresh;
+            if let Ok(mut guard) = self.dc_target.try_borrow_mut() {
+                *guard = fresh;
+            }
         }
     }
 
@@ -490,7 +492,14 @@ impl LayeredD2DRenderer {
 
         let (draw_res, end_res) = unsafe {
             let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return Ok(());
+            }
             let mem_dc: HDC = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_invalid() {
+                let _ = ReleaseDC(None, screen_dc);
+                return Ok(());
+            }
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -523,8 +532,7 @@ impl LayeredD2DRenderer {
                 bottom: height as i32,
             };
 
-            let (draw_res, end_res) = {
-                let target = self.dc_target.borrow();
+            let (draw_res, end_res) = if let Ok(target) = self.dc_target.try_borrow() {
                 match target.BindDC(mem_dc, &bind_rect) {
                     Ok(()) => {
                         target.BeginDraw();
@@ -559,6 +567,8 @@ impl LayeredD2DRenderer {
                     }
                     Err(e) => (Ok(()), Err(e)),
                 }
+            } else {
+                (Ok(()), Ok(()))
             };
 
             SelectObject(mem_dc, old);

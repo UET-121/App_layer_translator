@@ -7,12 +7,12 @@ use windows::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT, HGDIOBJ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON,
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HMENU, IDC_ARROW, SW_SHOW, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetWindowTextW, IsWindow, LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
+    BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW,
+    CS_VREDRAW, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HMENU, IDC_ARROW, SW_SHOW,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::config::{AppConfig, OcrEngineKind, TranslatorEngineKind};
@@ -242,7 +242,14 @@ impl SettingsDialog {
         }
     }
 
+    pub fn is_open(&self) -> bool {
+        unsafe { IsWindow(self.hwnd).as_bool() }
+    }
+
     pub fn set_download_status(&self, status: &str) {
+        if !self.is_open() {
+            return;
+        }
         unsafe {
             let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut SettingsDialogState;
             if !ptr.is_null() {
@@ -259,8 +266,10 @@ impl SettingsDialog {
 
 impl Drop for SettingsDialog {
     fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
+        if self.is_open() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
         }
     }
 }
@@ -403,69 +412,109 @@ unsafe extern "system" fn settings_wnd_proc(
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsDialogState;
     match msg {
         WM_COMMAND if !ptr.is_null() => {
-            let state = &*ptr;
             let cmd_id = (wparam.0 & 0xFFFF) as u16;
             match cmd_id {
                 ID_BTN_DOWNLOAD_MODELS => {
-                    let _ = PostMessageW(state.controller_hwnd, WM_APP_DOWNLOAD_MODELS, WPARAM(0), LPARAM(0));
+                    let controller_hwnd = {
+                        let state = &*ptr;
+                        let _ = SetWindowTextW(
+                            state.lbl_download_status,
+                            w!("Starting ONNX download..."),
+                        );
+                        state.controller_hwnd
+                    };
+                    let _ = PostMessageW(
+                        controller_hwnd,
+                        WM_APP_DOWNLOAD_MODELS,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
                 }
                 ID_BTN_CLEAR_CACHE => {
-                    let _ = SetWindowTextW(state.lbl_download_status, w!("Clearing cache..."));
-                    let _ = PostMessageW(state.controller_hwnd, WM_APP_CLEAR_CACHE, WPARAM(0), LPARAM(0));
+                    let controller_hwnd = {
+                        let state = &*ptr;
+                        let _ = SetWindowTextW(state.lbl_download_status, w!("Clearing cache..."));
+                        state.controller_hwnd
+                    };
+                    let _ = PostMessageW(controller_hwnd, WM_APP_CLEAR_CACHE, WPARAM(0), LPARAM(0));
                 }
                 ID_BTN_SAVE => {
-                    if let Ok(mut cfg) = state.shared_config.lock() {
-                        let tr_sel = SendMessageW(state.combo_translator, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-                        cfg.translator_engine = match tr_sel {
-                            1 => TranslatorEngineKind::Gemini,
-                            2 => TranslatorEngineKind::OpenAiCompatible,
-                            3 => TranslatorEngineKind::DeepL,
-                            4 => TranslatorEngineKind::Offline,
-                            _ => TranslatorEngineKind::GoogleFree,
-                        };
+                    let controller_hwnd = {
+                        let state = &*ptr;
+                        if let Ok(mut cfg) = state.shared_config.lock() {
+                            let tr_sel = SendMessageW(
+                                state.combo_translator,
+                                CB_GETCURSEL,
+                                WPARAM(0),
+                                LPARAM(0),
+                            )
+                            .0;
+                            cfg.translator_engine = match tr_sel {
+                                1 => TranslatorEngineKind::Gemini,
+                                2 => TranslatorEngineKind::OpenAiCompatible,
+                                3 => TranslatorEngineKind::DeepL,
+                                4 => TranslatorEngineKind::Offline,
+                                _ => TranslatorEngineKind::GoogleFree,
+                            };
 
-                        let key_text = read_control_text(state.edit_api_key);
-                        if key_text != "********" {
-                            let _ = cfg.set_api_key(&key_text);
-                        }
+                            let key_text = read_control_text(state.edit_api_key);
+                            if key_text != "********" {
+                                let _ = cfg.set_api_key(&key_text);
+                            }
 
-                        cfg.api_model = read_control_text(state.edit_model);
-                        cfg.api_endpoint = read_control_text(state.edit_endpoint);
-                        cfg.offline_fallback_enabled =
-                            SendMessageW(state.chk_fallback, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1;
-                        cfg.local_llm_endpoint = read_control_text(state.edit_local_endpoint);
+                            cfg.api_model = read_control_text(state.edit_model);
+                            cfg.api_endpoint = read_control_text(state.edit_endpoint);
+                            cfg.offline_fallback_enabled =
+                                SendMessageW(state.chk_fallback, BM_GETCHECK, WPARAM(0), LPARAM(0))
+                                    .0
+                                    == 1;
+                            cfg.local_llm_endpoint = read_control_text(state.edit_local_endpoint);
 
-                        let ocr_sel = SendMessageW(state.combo_ocr, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-                        cfg.ocr_engine = if ocr_sel == 1 {
-                            OcrEngineKind::WinRt
-                        } else {
-                            OcrEngineKind::AutoOnnx
-                        };
+                            let ocr_sel =
+                                SendMessageW(state.combo_ocr, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                            cfg.ocr_engine = if ocr_sel == 1 {
+                                OcrEngineKind::WinRt
+                            } else {
+                                OcrEngineKind::AutoOnnx
+                            };
 
-                        let lang = read_control_text(state.edit_winrt_lang);
-                        if !lang.trim().is_empty() {
-                            cfg.winrt_language = lang.trim().to_string();
+                            let lang = read_control_text(state.edit_winrt_lang);
+                            if !lang.trim().is_empty() {
+                                cfg.winrt_language = lang.trim().to_string();
+                            }
+                            if let Ok(ms) =
+                                read_control_text(state.edit_poll_ms).trim().parse::<u64>()
+                            {
+                                cfg.poll_interval_ms = ms;
+                            }
+                            if let Ok(op) =
+                                read_control_text(state.edit_opacity).trim().parse::<f32>()
+                            {
+                                cfg.overlay.bg_opacity = op;
+                            }
+                            if let Ok(fs) =
+                                read_control_text(state.edit_font_size).trim().parse::<f32>()
+                            {
+                                cfg.overlay.font_size = fs;
+                            }
+                            if let Ok(entries) = read_control_text(state.edit_cache_entries)
+                                .trim()
+                                .parse::<usize>()
+                            {
+                                cfg.cache_max_entries = entries;
+                            }
+                            if let Ok(mb) =
+                                read_control_text(state.edit_cache_mb).trim().parse::<u32>()
+                            {
+                                cfg.cache_max_mb = mb;
+                            }
+                            let clean = cfg.clone().sanitized();
+                            *cfg = clean;
+                            let _ = cfg.save_to(&AppConfig::default_config_path());
                         }
-                        if let Ok(ms) = read_control_text(state.edit_poll_ms).trim().parse::<u64>() {
-                            cfg.poll_interval_ms = ms;
-                        }
-                        if let Ok(op) = read_control_text(state.edit_opacity).trim().parse::<f32>() {
-                            cfg.overlay.bg_opacity = op;
-                        }
-                        if let Ok(fs) = read_control_text(state.edit_font_size).trim().parse::<f32>() {
-                            cfg.overlay.font_size = fs;
-                        }
-                        if let Ok(entries) = read_control_text(state.edit_cache_entries).trim().parse::<usize>() {
-                            cfg.cache_max_entries = entries;
-                        }
-                        if let Ok(mb) = read_control_text(state.edit_cache_mb).trim().parse::<u32>() {
-                            cfg.cache_max_mb = mb;
-                        }
-                        let clean = cfg.clone().sanitized();
-                        *cfg = clean;
-                        let _ = cfg.save_to(&AppConfig::default_config_path());
-                    }
-                    let _ = PostMessageW(state.controller_hwnd, WM_APP_SETTINGS_SAVED, WPARAM(0), LPARAM(0));
+                        state.controller_hwnd
+                    };
+                    let _ = PostMessageW(controller_hwnd, WM_APP_SETTINGS_SAVED, WPARAM(0), LPARAM(0));
                     let _ = DestroyWindow(hwnd);
                 }
                 ID_BTN_CANCEL => {

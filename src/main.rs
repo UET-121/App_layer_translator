@@ -13,7 +13,9 @@ mod win_app {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::CreateMutexW;
-    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+    use windows::Win32::System::WinRT::{
+        RoInitialize, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED,
+    };
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
@@ -110,9 +112,37 @@ mod win_app {
     }
 
     pub fn run() {
+        std::panic::set_hook(Box::new(|info| {
+            let log_path = AppConfig::app_data_dir().join("crash.log");
+            if let Some(parent) = log_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "Unknown panic payload".to_string()
+            };
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown location".to_string());
+            let entry = format!("PANIC at {loc}: {payload}\n");
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                use std::io::Write;
+                let _ = file.write_all(entry.as_bytes());
+            }
+            tracing::error!("PANIC at {loc}: {payload}");
+        }));
+
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            let _ = RoInitialize(RO_INIT_SINGLETHREADED);
 
             let _mutex = CreateMutexW(None, false, w!("Local\\AppLayerTranslatorSingleInstance"));
             if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -176,10 +206,6 @@ mod win_app {
             .expect("Tokio runtime");
 
         let worker_cfg = cfg.clone();
-        runtime.spawn(async move {
-            run_worker(worker_cfg, cmd_rx, ui_tx, wakeup).await;
-        });
-
         let renderer = LayeredD2DRenderer::new().expect("Direct2D/DirectWrite init");
         let hud_rect = cfg.overlay.hud_rect.unwrap_or(ScreenRect {
             x: 60,
@@ -211,7 +237,7 @@ mod win_app {
             info!("Hotkey warning: {w}");
         }
 
-        let state = Box::new(ControllerState {
+        let state = Box::new(RefCell::new(ControllerState {
             shared_config,
             cmd_tx: cmd_tx.clone(),
             ui_rx,
@@ -230,17 +256,28 @@ mod win_app {
             region_inplace: true,
             inplace_is_full_window: false,
             status_text: "Idle".to_string(),
-        });
-        state.sync_toolbar();
+        }));
+        state.borrow().sync_toolbar();
 
         unsafe {
             SetWindowLongPtrW(
                 controller_hwnd,
                 GWLP_USERDATA,
-                Box::into_raw(Box::new(RefCell::new(*state))) as isize,
+                Box::into_raw(state) as isize,
             );
+
+            // Spawn the worker only after GWLP_USERDATA is initialized so WM_APP_UI_EVENT
+            // can never race ahead of controller state setup.
+            runtime.spawn(async move {
+                run_worker(worker_cfg, cmd_rx, ui_tx, wakeup).await;
+            });
+
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            loop {
+                let gm = GetMessageW(&mut msg, None, 0, 0).0;
+                if gm <= 0 {
+                    break;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -397,11 +434,10 @@ mod win_app {
                 let already_open = state
                     .settings
                     .as_ref()
-                    .map(|s| unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::IsWindow(s.hwnd()).as_bool()
-                    })
+                    .map(|s| s.is_open())
                     .unwrap_or(false);
                 if !already_open {
+                    state.settings = None;
                     if let Ok(dlg) = SettingsDialog::open(controller_hwnd, state.shared_config.clone())
                     {
                         state.settings = Some(dlg);
@@ -577,7 +613,11 @@ mod win_app {
                         }
                         UiEvent::ModelDownloadStatus(s) => {
                             if let Some(dlg) = &state.settings {
-                                dlg.set_download_status(&s);
+                                if dlg.is_open() {
+                                    dlg.set_download_status(&s);
+                                } else {
+                                    state.settings = None;
+                                }
                             }
                         }
                         UiEvent::ErrorNotice(err) => {

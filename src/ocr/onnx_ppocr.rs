@@ -351,6 +351,13 @@ impl OnnxPpOcrBackend {
             if !p.exists() {
                 return Err(OcrError::ModelMissing(p.display().to_string()));
             }
+            let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            if size == 0 {
+                return Err(OcrError::ModelMissing(format!(
+                    "{} (empty file)",
+                    p.display()
+                )));
+            }
         }
 
         let dict_raw = std::fs::read_to_string(&dict_path)?;

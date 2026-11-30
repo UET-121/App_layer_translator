@@ -1,3 +1,5 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,6 +39,14 @@ fn abort_job(slot: &mut Option<JoinHandle<()>>) {
     }
 }
 
+struct DownloadGuard(Arc<AtomicBool>);
+
+impl Drop for DownloadGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 pub trait UiWakeup: Send + Sync {
     fn wake(&self);
 }
@@ -72,6 +82,7 @@ pub async fn run_worker(
 
     let mut active_region_job: Option<JoinHandle<()>> = None;
     let mut active_scan_job: Option<JoinHandle<()>> = None;
+    let download_in_progress = Arc::new(AtomicBool::new(false));
 
     #[cfg(windows)]
     let mut capturer = crate::capture::bitblt::BitBltCapturer::new();
@@ -159,9 +170,24 @@ pub async fn run_worker(
                         );
                     }
                     AppCommand::DownloadOnnxModels => {
+                        if download_in_progress
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_err()
+                        {
+                            emit(
+                                &ui_tx,
+                                &wakeup,
+                                UiEvent::ModelDownloadStatus(
+                                    "Download already in progress...".into(),
+                                ),
+                            );
+                            continue;
+                        }
+                        let flag = download_in_progress.clone();
                         let tx = ui_tx.clone();
                         let wk = wakeup.clone();
                         tokio::spawn(async move {
+                            let _guard = DownloadGuard(flag);
                             download_models_task(tx, wk).await;
                         });
                     }
@@ -737,35 +763,89 @@ fn build_router(
     )
 }
 
+fn try_load_onnx_safely(models_dir: &Path) -> Result<OnnxPpOcrBackend, crate::ocr::OcrError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        OnnxPpOcrBackend::load(models_dir)
+    })) {
+        Ok(res) => res,
+        Err(_) => Err(crate::ocr::OcrError::Inference(
+            "ONNX runtime panicked while loading model".to_string(),
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn try_init_winrt(lang: &str) -> Result<crate::ocr::winrt::WinRtOcrBackend, crate::ocr::OcrError> {
+    let run_once = |tag: &str| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::ocr::winrt::WinRtOcrBackend::new(tag)
+        })) {
+            Ok(res) => res,
+            Err(_) => Err(crate::ocr::OcrError::Win32(
+                "WinRT OCR initialization panicked".to_string(),
+            )),
+        }
+    };
+
+    match run_once(lang) {
+        Ok(backend) => Ok(backend),
+        Err(first_err) => {
+            let trimmed = lang.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                warn!("WinRT OCR for '{trimmed}' failed ({first_err}); retrying 'auto'");
+                run_once("auto")
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
 fn build_ocr_backend(
     cfg: &AppConfig,
     ui_tx: &UnboundedSender<UiEvent>,
     wakeup: &Arc<dyn UiWakeup>,
 ) -> Option<Arc<dyn OcrBackend>> {
     match cfg.ocr_engine {
-        OcrEngineKind::AutoOnnx => match OnnxPpOcrBackend::load(&AppConfig::models_dir()) {
+        OcrEngineKind::AutoOnnx => match try_load_onnx_safely(&AppConfig::models_dir()) {
             Ok(b) => Some(Arc::new(b)),
             Err(err) => {
                 #[cfg(windows)]
                 {
-                    if let Ok(winrt) = crate::ocr::winrt::WinRtOcrBackend::new(&cfg.winrt_language) {
-                        emit(
-                            ui_tx,
-                            wakeup,
-                            UiEvent::StatusText("WinRT fallback".to_string()),
-                        );
-                        info!("ONNX OCR unavailable ({err}); falling back to WinRT OCR");
-                        return Some(Arc::new(winrt));
+                    match try_init_winrt(&cfg.winrt_language) {
+                        Ok(winrt) => {
+                            let label = if cfg!(feature = "onnx-ocr") {
+                                "WinRT fallback"
+                            } else {
+                                "WinRT Ready"
+                            };
+                            emit(ui_tx, wakeup, UiEvent::StatusText(label.to_string()));
+                            info!("ONNX OCR unavailable ({err}); falling back to WinRT OCR");
+                            return Some(Arc::new(winrt));
+                        }
+                        Err(winrt_err) => {
+                            emit(
+                                ui_tx,
+                                wakeup,
+                                UiEvent::ErrorNotice(format!(
+                                    "OCR unavailable (WinRT: {winrt_err})"
+                                )),
+                            );
+                            return None;
+                        }
                     }
                 }
-                emit(ui_tx, wakeup, UiEvent::ErrorNotice(err.to_string()));
-                None
+                #[cfg(not(windows))]
+                {
+                    emit(ui_tx, wakeup, UiEvent::ErrorNotice(err.to_string()));
+                    None
+                }
             }
         },
         OcrEngineKind::WinRt => {
             #[cfg(windows)]
             {
-                match crate::ocr::winrt::WinRtOcrBackend::new(&cfg.winrt_language) {
+                match try_init_winrt(&cfg.winrt_language) {
                     Ok(winrt) => Some(Arc::new(winrt)),
                     Err(e) => {
                         emit(ui_tx, wakeup, UiEvent::ErrorNotice(e.to_string()));
@@ -785,4 +865,25 @@ fn build_ocr_backend(
 fn emit(ui_tx: &UnboundedSender<UiEvent>, wakeup: &Arc<dyn UiWakeup>, event: UiEvent) {
     let _ = ui_tx.send(event);
     wakeup.wake();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_onnx_does_not_panic_and_emits_clean_status() {
+        let res = try_load_onnx_safely(Path::new("/nonexistent_alt_models_dir_12345"));
+        assert!(res.is_err());
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let wakeup: Arc<dyn UiWakeup> = Arc::new(NoopWakeup);
+        let cfg = AppConfig::default();
+        let _backend = build_ocr_backend(&cfg, &tx, &wakeup);
+        let ev = rx.try_recv().expect("should emit status or error notice");
+        match ev {
+            UiEvent::StatusText(_) | UiEvent::ErrorNotice(_) => {}
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
 }
