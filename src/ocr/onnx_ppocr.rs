@@ -481,10 +481,13 @@ impl OcrBackend for OnnxPpOcrBackend {
 
             let (text, confidence) = ctc_greedy_decode(&logits, timesteps, vocab_size, &self.dict);
             if !text.trim().is_empty() && confidence >= 0.35 {
+                let font_size_px =
+                    crate::ocr::layout::estimate_font_size_px(&text, orig_box.height as f32 * 0.88);
                 lines.push(OcrLine {
                     text,
                     confidence,
                     bbox: orig_box,
+                    font_size_px,
                 });
             }
         }

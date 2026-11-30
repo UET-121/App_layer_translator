@@ -12,8 +12,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::ui::{
-    CMD_EXIT, CMD_OPEN_SETTINGS, CMD_SCAN_WINDOW, CMD_SELECT_REGION, CMD_TOGGLE_LOCK,
-    CMD_TOGGLE_REALTIME, CMD_TOGGLE_REGION_STYLE, CMD_TOGGLE_SNAPSHOT_BACKDROP,
+    CMD_CLEAR_CACHE, CMD_EXIT, CMD_OPEN_SETTINGS, CMD_SCAN_WINDOW, CMD_SELECT_REGION,
+    CMD_TOGGLE_LOCK, CMD_TOGGLE_REALTIME, CMD_TOGGLE_REGION_STYLE, CMD_TOGGLE_SNAPSHOT_BACKDROP,
     CMD_TOGGLE_TOOLBAR, CMD_TOGGLE_VISIBILITY, WM_APP_TRAY_CALLBACK,
 };
 
@@ -109,6 +109,7 @@ impl TrayIcon {
                 w!("Show Mini Toolbar"),
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(menu, MF_STRING, CMD_CLEAR_CACHE as usize, w!("Clear Translation & Snapshot Cache"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS as usize, w!("Settings..."));
             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, w!("Exit"));
 

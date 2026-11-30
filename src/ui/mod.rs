@@ -12,6 +12,7 @@ pub const WM_APP_UI_EVENT: u32 = 0x8000 + 1;
 pub const WM_APP_TRAY_CALLBACK: u32 = 0x8000 + 2;
 pub const WM_APP_SETTINGS_SAVED: u32 = 0x8000 + 3;
 pub const WM_APP_DOWNLOAD_MODELS: u32 = 0x8000 + 4;
+pub const WM_APP_CLEAR_CACHE: u32 = 0x8000 + 5;
 
 pub const CMD_TOGGLE_REALTIME: u16 = 1001;
 pub const CMD_SELECT_REGION: u16 = 1002;
@@ -24,6 +25,7 @@ pub const CMD_EXIT: u16 = 1008;
 pub const CMD_PICK_APP: u16 = 1009;
 pub const CMD_TOGGLE_SNAPSHOT_BACKDROP: u16 = 1010;
 pub const CMD_TOGGLE_REGION_STYLE: u16 = 1011;
+pub const CMD_CLEAR_CACHE: u16 = 1012;
 
 pub const CMD_SELECT_APP_AUTO: u16 = 3000;
 pub const CMD_SELECT_APP_FIRST: u16 = 3001;
@@ -37,6 +39,7 @@ pub enum AppCommand {
     ScanWindow(Option<isize>),
     ReloadConfig(AppConfig),
     DownloadOnnxModels,
+    ClearCache,
     Shutdown,
 }
 

@@ -96,6 +96,11 @@ pub struct AppConfig {
     pub ocr_engine: OcrEngineKind,
     pub winrt_language: String,
     pub translator_engine: TranslatorEngineKind,
+    pub persist_translation_cache: bool,
+    pub cache_max_entries: usize,
+    pub cache_max_mb: u32,
+    pub snapshot_cache_max_entries: usize,
+    pub snapshot_cache_max_mb: u32,
     pub offline_fallback_enabled: bool,
     pub offline_idle_unload_secs: u64,
     pub api_endpoint: String,
@@ -116,6 +121,11 @@ impl Default for AppConfig {
             ocr_engine: OcrEngineKind::AutoOnnx,
             winrt_language: "auto".to_string(),
             translator_engine: TranslatorEngineKind::GoogleFree,
+            persist_translation_cache: true,
+            cache_max_entries: 2048,
+            cache_max_mb: 4,
+            snapshot_cache_max_entries: 16,
+            snapshot_cache_max_mb: 48,
             offline_fallback_enabled: true,
             offline_idle_unload_secs: 300,
             api_endpoint: String::new(),
@@ -157,6 +167,10 @@ impl AppConfig {
         Self::app_data_dir().join("models")
     }
 
+    pub fn translation_cache_path() -> PathBuf {
+        Self::app_data_dir().join("translation_cache.tsv")
+    }
+
     pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
         if !path.exists() {
             return Ok(Self::default());
@@ -179,6 +193,10 @@ impl AppConfig {
         self.poll_interval_ms = self.poll_interval_ms.clamp(150, 5000);
         self.debounce_ms = self.debounce_ms.clamp(50, 2000);
         self.diff_threshold = self.diff_threshold.clamp(0.5, 50.0);
+        self.cache_max_entries = self.cache_max_entries.clamp(50, 20_000);
+        self.cache_max_mb = self.cache_max_mb.clamp(1, 64);
+        self.snapshot_cache_max_entries = self.snapshot_cache_max_entries.clamp(4, 64);
+        self.snapshot_cache_max_mb = self.snapshot_cache_max_mb.clamp(8, 256);
         self.offline_idle_unload_secs = self.offline_idle_unload_secs.clamp(30, 3600);
         self.overlay.bg_opacity = self.overlay.bg_opacity.clamp(0.25, 0.98);
         self.overlay.font_size = self.overlay.font_size.clamp(10.0, 48.0);
@@ -339,10 +357,18 @@ mod tests {
     fn sanitize_clamps_out_of_range_values() {
         let mut cfg = AppConfig::default();
         cfg.poll_interval_ms = 10;
+        cfg.cache_max_entries = 5;
+        cfg.cache_max_mb = 500;
+        cfg.snapshot_cache_max_entries = 1;
+        cfg.snapshot_cache_max_mb = 1024;
         cfg.overlay.bg_opacity = 5.0;
         cfg.overlay.font_size = 2.0;
         let clean = cfg.sanitized();
         assert_eq!(clean.poll_interval_ms, 150);
+        assert_eq!(clean.cache_max_entries, 50);
+        assert_eq!(clean.cache_max_mb, 64);
+        assert_eq!(clean.snapshot_cache_max_entries, 4);
+        assert_eq!(clean.snapshot_cache_max_mb, 256);
         assert_eq!(clean.overlay.bg_opacity, 0.98);
         assert_eq!(clean.overlay.font_size, 10.0);
     }

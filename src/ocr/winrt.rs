@@ -4,7 +4,8 @@ use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
 
-use crate::capture::{scale_bgra_bilinear, BgraFrame, ScreenRect};
+use crate::capture::{enhance_bgra_for_ocr, scale_bgra_bilinear, BgraFrame, ScreenRect};
+use crate::ocr::layout::estimate_font_size_px;
 use crate::ocr::{OcrBackend, OcrError, OcrLine};
 
 pub struct WinRtOcrBackend {
@@ -114,16 +115,19 @@ impl WinRtOcrBackend {
             }
 
             let mut bbox: Option<ScreenRect> = None;
+            let mut word_heights: Vec<f32> = Vec::new();
             if let Ok(words) = line.Words() {
                 let wcount = words.Size().unwrap_or(0);
                 for j in 0..wcount {
                     if let Ok(word) = words.GetAt(j) {
                         if let Ok(r) = word.BoundingRect() {
+                            let h_px = (r.Height * scale_back).max(1.0);
+                            word_heights.push(h_px);
                             let rect = ScreenRect {
                                 x: (r.X * scale_back).floor().max(0.0) as i32,
                                 y: (r.Y * scale_back).floor().max(0.0) as i32,
                                 width: (r.Width * scale_back).ceil().max(1.0) as u32,
-                                height: (r.Height * scale_back).ceil().max(1.0) as u32,
+                                height: h_px.ceil() as u32,
                             };
                             bbox = Some(match bbox {
                                 Some(prev) => prev.union(&rect),
@@ -135,10 +139,18 @@ impl WinRtOcrBackend {
             }
 
             if let Some(bbox) = bbox {
+                let ref_height = if word_heights.is_empty() {
+                    bbox.height as f32
+                } else {
+                    word_heights.sort_by(|a, b| a.total_cmp(b));
+                    word_heights[word_heights.len() / 2]
+                };
+                let font_size_px = estimate_font_size_px(&text, ref_height);
                 out.push(OcrLine {
                     text,
                     confidence: 1.0,
                     bbox,
+                    font_size_px,
                 });
             }
         }
@@ -200,21 +212,19 @@ impl OcrBackend for WinRtOcrBackend {
         }
 
         let max_side = frame.width.max(frame.height);
-        // Upscale smaller UI/region captures 2x so WinRT OCR detects small/thin fonts accurately,
+        // Upscale smaller UI/region captures 2x and sharpen edges so WinRT OCR detects thin/small fonts accurately,
         // and clamp oversized captures below OcrEngine::MaxImageDimension().
         let (ocr_frame, scale_back) =
             if frame.width < 1200 && frame.height < 900 && max_side * 2 <= self.max_dim {
-                (
-                    scale_bgra_bilinear(frame, frame.width * 2, frame.height * 2),
-                    0.5f32,
-                )
+                let upscaled = scale_bgra_bilinear(frame, frame.width * 2, frame.height * 2);
+                (enhance_bgra_for_ocr(&upscaled), 0.5f32)
             } else if max_side > self.max_dim {
                 let ratio = self.max_dim as f32 / max_side as f32;
                 let nw = ((frame.width as f32 * ratio).floor() as u32).max(16);
                 let nh = ((frame.height as f32 * ratio).floor() as u32).max(16);
                 (scale_bgra_bilinear(frame, nw, nh), 1.0f32 / ratio)
             } else {
-                (frame.clone(), 1.0f32)
+                (enhance_bgra_for_ocr(frame), 1.0f32)
             };
 
         let buf = CryptographicBuffer::CreateFromByteArray(&ocr_frame.data)

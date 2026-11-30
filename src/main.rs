@@ -37,11 +37,12 @@ mod win_app {
     use app_layer_translator::ui::toolbar::ToolbarWindow;
     use app_layer_translator::ui::tray::TrayIcon;
     use app_layer_translator::ui::{
-        AppCommand, UiEvent, CMD_EXIT, CMD_OPEN_SETTINGS, CMD_PICK_APP, CMD_SCAN_WINDOW,
-        CMD_SELECT_APP_AUTO, CMD_SELECT_APP_FIRST, CMD_SELECT_APP_LAST, CMD_SELECT_REGION,
-        CMD_TOGGLE_LOCK, CMD_TOGGLE_REALTIME, CMD_TOGGLE_REGION_STYLE,
+        AppCommand, UiEvent, CMD_CLEAR_CACHE, CMD_EXIT, CMD_OPEN_SETTINGS, CMD_PICK_APP,
+        CMD_SCAN_WINDOW, CMD_SELECT_APP_AUTO, CMD_SELECT_APP_FIRST, CMD_SELECT_APP_LAST,
+        CMD_SELECT_REGION, CMD_TOGGLE_LOCK, CMD_TOGGLE_REALTIME, CMD_TOGGLE_REGION_STYLE,
         CMD_TOGGLE_SNAPSHOT_BACKDROP, CMD_TOGGLE_TOOLBAR, CMD_TOGGLE_VISIBILITY,
-        WM_APP_DOWNLOAD_MODELS, WM_APP_SETTINGS_SAVED, WM_APP_TRAY_CALLBACK, WM_APP_UI_EVENT,
+        WM_APP_CLEAR_CACHE, WM_APP_DOWNLOAD_MODELS, WM_APP_SETTINGS_SAVED, WM_APP_TRAY_CALLBACK,
+        WM_APP_UI_EVENT,
     };
     use app_layer_translator::worker::{run_worker, UiWakeup};
 
@@ -390,6 +391,11 @@ mod win_app {
                     }
                 }
             }
+            CMD_CLEAR_CACHE => {
+                state.inplace.hide();
+                state.inplace_is_full_window = false;
+                let _ = state.cmd_tx.send(AppCommand::ClearCache);
+            }
             CMD_EXIT => unsafe {
                 PostQuitMessage(0);
             },
@@ -465,6 +471,12 @@ mod win_app {
             }
             WM_APP_DOWNLOAD_MODELS => {
                 let _ = state.cmd_tx.send(AppCommand::DownloadOnnxModels);
+                LRESULT(0)
+            }
+            WM_APP_CLEAR_CACHE => {
+                state.inplace.hide();
+                state.inplace_is_full_window = false;
+                let _ = state.cmd_tx.send(AppCommand::ClearCache);
                 LRESULT(0)
             }
             WM_APP_UI_EVENT => {

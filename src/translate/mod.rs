@@ -1,14 +1,16 @@
+pub mod cache;
 pub mod google_free;
 pub mod llm_api;
 pub mod offline;
 
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use lru::LruCache;
 use thiserror::Error;
+
+use crate::translate::cache::ScriptTranslationCache;
 
 #[derive(Debug, Error)]
 pub enum TranslateError {
@@ -136,7 +138,7 @@ pub struct TranslationBatchOutput {
 }
 
 pub struct HybridRouter {
-    cache: Mutex<LruCache<String, String>>,
+    cache: Mutex<ScriptTranslationCache>,
     primary: Arc<dyn Translator>,
     fallback: Option<Arc<dyn Translator>>,
     offline_fallback_enabled: bool,
@@ -149,9 +151,30 @@ impl HybridRouter {
         offline_fallback_enabled: bool,
         cache_capacity: usize,
     ) -> Self {
-        let cap = NonZeroUsize::new(cache_capacity.max(16)).unwrap();
+        Self::with_disk_cache(
+            primary,
+            fallback,
+            offline_fallback_enabled,
+            cache_capacity,
+            4 * 1024 * 1024,
+            None,
+        )
+    }
+
+    pub fn with_disk_cache(
+        primary: Arc<dyn Translator>,
+        fallback: Option<Arc<dyn Translator>>,
+        offline_fallback_enabled: bool,
+        cache_max_entries: usize,
+        cache_max_bytes: usize,
+        disk_path: Option<PathBuf>,
+    ) -> Self {
         Self {
-            cache: Mutex::new(LruCache::new(cap)),
+            cache: Mutex::new(ScriptTranslationCache::open(
+                cache_max_entries,
+                cache_max_bytes,
+                disk_path,
+            )),
             primary,
             fallback,
             offline_fallback_enabled,
@@ -195,7 +218,7 @@ impl HybridRouter {
                     continue;
                 }
                 if let Some(hit) = cache.get(key) {
-                    results[i] = Some(hit.clone());
+                    results[i] = Some(hit);
                     cache_hits += 1;
                 } else if !missing_map.contains_key(key) {
                     let idx = missing_unique.len();
@@ -241,7 +264,7 @@ impl HybridRouter {
                 .map_err(|_| TranslateError::Unavailable("Cache lock poisoned".to_string()))?;
 
             for (src, dst) in missing_unique.iter().zip(translated_missing.iter()) {
-                cache.put(src.clone(), dst.clone());
+                cache.put(src, dst.clone());
             }
         }
 

@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{AppConfig, OcrEngineKind, TranslatorEngineKind};
-use crate::ui::{WM_APP_DOWNLOAD_MODELS, WM_APP_SETTINGS_SAVED};
+use crate::ui::{WM_APP_CLEAR_CACHE, WM_APP_DOWNLOAD_MODELS, WM_APP_SETTINGS_SAVED};
 
 const ID_COMBO_TRANSLATOR: u16 = 2001;
 const ID_EDIT_API_KEY: u16 = 2002;
@@ -32,6 +32,9 @@ const ID_EDIT_FONT_SIZE: u16 = 2011;
 const ID_BTN_DOWNLOAD_MODELS: u16 = 2012;
 const ID_BTN_SAVE: u16 = 2013;
 const ID_BTN_CANCEL: u16 = 2014;
+const ID_EDIT_CACHE_ENTRIES: u16 = 2015;
+const ID_EDIT_CACHE_MB: u16 = 2016;
+const ID_BTN_CLEAR_CACHE: u16 = 2017;
 
 struct SettingsDialogState {
     controller_hwnd: HWND,
@@ -47,6 +50,8 @@ struct SettingsDialogState {
     edit_poll_ms: HWND,
     edit_opacity: HWND,
     edit_font_size: HWND,
+    edit_cache_entries: HWND,
+    edit_cache_mb: HWND,
     lbl_download_status: HWND,
 }
 
@@ -85,7 +90,7 @@ impl SettingsDialog {
                 160,
                 120,
                 470,
-                484,
+                518,
                 None,
                 None,
                 hinstance,
@@ -200,7 +205,15 @@ impl SettingsDialog {
             make_label(hwnd, hinstance, font, "HUD Font Size:", 16, y + 3, 140, 20)?;
             let edit_font_size = make_edit(hwnd, hinstance, font, &format!("{:.0}", cfg.overlay.font_size), 165, y, 80, 22, ID_EDIT_FONT_SIZE, false)?;
 
-            y += 42;
+            y += 30;
+            make_label(hwnd, hinstance, font, "Cache Max Entries:", 16, y + 3, 140, 20)?;
+            let edit_cache_entries = make_edit(hwnd, hinstance, font, &cfg.cache_max_entries.to_string(), 165, y, 80, 22, ID_EDIT_CACHE_ENTRIES, false)?;
+
+            make_label(hwnd, hinstance, font, "Cache Cap (MB):", 258, y + 3, 110, 20)?;
+            let edit_cache_mb = make_edit(hwnd, hinstance, font, &cfg.cache_max_mb.to_string(), 372, y, 68, 22, ID_EDIT_CACHE_MB, false)?;
+
+            y += 38;
+            make_button(hwnd, hinstance, font, "Clear Cache", 16, y, 110, 28, ID_BTN_CLEAR_CACHE)?;
             make_button(hwnd, hinstance, font, "Save", 252, y, 90, 28, ID_BTN_SAVE)?;
             make_button(hwnd, hinstance, font, "Cancel", 350, y, 90, 28, ID_BTN_CANCEL)?;
 
@@ -218,6 +231,8 @@ impl SettingsDialog {
                 edit_poll_ms,
                 edit_opacity,
                 edit_font_size,
+                edit_cache_entries,
+                edit_cache_mb,
                 lbl_download_status,
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -394,6 +409,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 ID_BTN_DOWNLOAD_MODELS => {
                     let _ = PostMessageW(state.controller_hwnd, WM_APP_DOWNLOAD_MODELS, WPARAM(0), LPARAM(0));
                 }
+                ID_BTN_CLEAR_CACHE => {
+                    let _ = SetWindowTextW(state.lbl_download_status, w!("Clearing cache..."));
+                    let _ = PostMessageW(state.controller_hwnd, WM_APP_CLEAR_CACHE, WPARAM(0), LPARAM(0));
+                }
                 ID_BTN_SAVE => {
                     if let Ok(mut cfg) = state.shared_config.lock() {
                         let tr_sel = SendMessageW(state.combo_translator, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
@@ -435,6 +454,12 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         if let Ok(fs) = read_control_text(state.edit_font_size).trim().parse::<f32>() {
                             cfg.overlay.font_size = fs;
+                        }
+                        if let Ok(entries) = read_control_text(state.edit_cache_entries).trim().parse::<usize>() {
+                            cfg.cache_max_entries = entries;
+                        }
+                        if let Ok(mb) = read_control_text(state.edit_cache_mb).trim().parse::<u32>() {
+                            cfg.cache_max_mb = mb;
                         }
                         let clean = cfg.clone().sanitized();
                         *cfg = clean;

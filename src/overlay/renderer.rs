@@ -266,14 +266,14 @@ impl LayeredD2DRenderer {
 
             let alpha = bg_opacity.max(0.90).clamp(0.5, 0.98);
             for b in boxes {
-                let pad_x = 4.0f32;
-                let pad_y = 2.0f32;
+                let pad_x = 2.0f32;
+                let pad_y = 1.0f32;
                 let left = (b.rect.x as f32 - pad_x).max(0.0);
                 let top = (b.rect.y as f32 - pad_y).max(0.0);
                 let right = (b.rect.right() as f32 + pad_x).min(w as f32);
                 let bottom = (b.rect.bottom() as f32 + pad_y).min(h as f32);
-                let bw = (right - left).max(16.0);
-                let bh = (bottom - top).max(14.0);
+                let bw = (right - left).max(14.0);
+                let bh = (bottom - top).max(12.0);
 
                 let bg_color = D2D1_COLOR_F {
                     r: b.bg_rgb.0 as f32 / 255.0,
@@ -298,21 +298,23 @@ impl LayeredD2DRenderer {
                         right: left + bw,
                         bottom: top + bh,
                     },
-                    radiusX: 4.0,
-                    radiusY: 4.0,
+                    radiusX: 3.0,
+                    radiusY: 3.0,
                 };
                 self.dc_target.FillRoundedRectangle(&rrect, &bg_brush);
 
-                if let Ok(layout) = self.fit_text_layout(
+                if let Ok((layout, text_h)) = self.fit_text_layout_exact(
                     &b.text,
                     font_family,
-                    (bw - 6.0).max(8.0),
+                    b.font_size_px,
+                    (bw - 4.0).max(8.0),
                     (bh - 2.0).max(8.0),
                 ) {
+                    let y_offset = ((bh - text_h) * 0.5).max(0.0);
                     self.dc_target.DrawTextLayout(
                         D2D_POINT_2F {
-                            x: left + 3.0,
-                            y: top + 1.0,
+                            x: left + 2.0,
+                            y: top + y_offset,
                         },
                         &layout,
                         &fg_brush,
@@ -325,19 +327,39 @@ impl LayeredD2DRenderer {
         })
     }
 
-    /// Binary-searches the largest readable font size so translated English text fits inside `max_w x max_h`.
-    fn fit_text_layout(
+    /// Renders at the exact OCR-measured `target_font_px` when it fits the box, and only
+    /// scales down smoothly (up to ~62% of target, min 7.5px) if English overflows.
+    fn fit_text_layout_exact(
         &self,
         text: &str,
         font_family: &str,
+        target_font_px: f32,
         max_w: f32,
         max_h: f32,
-    ) -> windows::core::Result<IDWriteTextLayout> {
-        let mut low = 7.5f32;
-        let mut high = max_h.clamp(9.0, 26.0);
+    ) -> windows::core::Result<(IDWriteTextLayout, f32)> {
+        let preferred = if target_font_px > 0.0 {
+            target_font_px.clamp(8.5, 48.0)
+        } else {
+            max_h.clamp(10.0, 24.0)
+        };
+
+        let fmt_pref = self.create_format(font_family, preferred)?;
+        let layout_pref = self.create_layout(text, &fmt_pref, max_w, max_h)?;
+        let mut metrics_pref = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            layout_pref.GetMetrics(&mut metrics_pref)?;
+        }
+        if metrics_pref.height <= max_h + 1.0
+            && metrics_pref.widthIncludingTrailingWhitespace <= max_w + 1.0
+        {
+            return Ok((layout_pref, metrics_pref.height));
+        }
+
+        let mut low = (preferred * 0.62).max(7.5);
+        let mut high = preferred;
         let mut best_size = low;
 
-        for _ in 0..8 {
+        for _ in 0..7 {
             let mid = (low + high) * 0.5;
             let fmt = self.create_format(font_family, mid)?;
             let layout = self.create_layout(text, &fmt, max_w, max_h)?;
@@ -356,7 +378,12 @@ impl LayeredD2DRenderer {
         }
 
         let fmt = self.create_format(font_family, best_size)?;
-        self.create_layout(text, &fmt, max_w, max_h)
+        let layout = self.create_layout(text, &fmt, max_w, max_h)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            layout.GetMetrics(&mut metrics)?;
+        }
+        Ok((layout, metrics.height))
     }
 
     fn create_format(

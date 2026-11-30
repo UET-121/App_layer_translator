@@ -9,16 +9,17 @@ pub mod renderer;
 
 use crate::capture::ScreenRect;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InPlaceBox {
     pub rect: ScreenRect,
     pub text: String,
     pub bg_rgb: (u8, u8, u8),
     pub fg_rgb: (u8, u8, u8),
+    pub font_size_px: f32,
 }
 
-/// Expands narrow/short bounding boxes (common for dense CJK text) so translated English
-/// fits cleanly without clipping, while avoiding collisions with neighboring boxes.
+/// Adjusts bounding boxes minimally when translated English exceeds the original OCR box
+/// at the extracted `font_size_px`, while leaving boxes untouched if they already fit.
 pub fn expand_boxes_for_english(boxes: &mut [InPlaceBox], canvas_w: u32, canvas_h: u32) {
     if boxes.is_empty() || canvas_w == 0 || canvas_h == 0 {
         return;
@@ -30,27 +31,40 @@ pub fn expand_boxes_for_english(boxes: &mut [InPlaceBox], canvas_w: u32, canvas_
 
     for i in 0..boxes.len() {
         let r = orig_rects[i];
-        let char_count = boxes[i].text.chars().count().max(1) as u32;
-        // Estimate minimum readable width for English text at ~6.5px/char (up to 1.85x original width)
-        let desired_w = (r.width as f32 * 1.85)
-            .max((char_count as f32 * 6.2).min(r.width as f32 * 2.2))
-            .ceil() as u32;
-        let max_w = (r.width.saturating_mul(2).max(r.width + 64)).min(canvas_w);
-        let target_w = desired_w.clamp(r.width, max_w);
+        let font_px = if boxes[i].font_size_px > 0.0 {
+            boxes[i].font_size_px.clamp(8.5, 48.0)
+        } else {
+            (r.height as f32 * 0.85).clamp(9.0, 28.0)
+        };
+
+        let char_count = boxes[i].text.chars().count().max(1) as f32;
+        let max_lines = ((r.height as f32) / (font_px * 1.15)).floor().max(1.0);
+        let est_total_w = char_count * font_px * 0.56 + 6.0;
+        let capacity_w = (r.width as f32) * max_lines;
+
+        // If the translated text already fits inside the original OCR box at `font_px`,
+        // keep the exact OCR extraction position & dimensions.
+        if est_total_w <= capacity_w && (r.height as f32) >= font_px * 1.05 {
+            continue;
+        }
+
+        let needed_w = (est_total_w / max_lines).ceil() as u32;
+        let max_w = (r.width.saturating_mul(2).max(r.width + 48)).min(canvas_w);
+        let target_w = needed_w.clamp(r.width, max_w);
 
         let mut new_right = (r.x + target_w as i32).min(max_x);
-        // Do not expand horizontally into a neighbor on the same vertical band.
         for (j, other) in orig_rects.iter().enumerate() {
             if i == j {
                 continue;
             }
             let v_overlap = r.bottom().min(other.bottom()) - r.y.max(other.y);
             if v_overlap > 2 && other.x >= r.right() {
-                new_right = new_right.min((other.x - 4).max(r.right()));
+                new_right = new_right.min((other.x - 3).max(r.right()));
             }
         }
 
-        let target_h = r.height.max(20);
+        let min_h = (font_px * 1.2).ceil().max(16.0) as u32;
+        let target_h = r.height.max(min_h);
         let mut new_bottom = (r.y + target_h as i32).min(max_y);
         for (j, other) in orig_rects.iter().enumerate() {
             if i == j {
@@ -75,7 +89,7 @@ pub fn expand_boxes_for_english(boxes: &mut [InPlaceBox], canvas_w: u32, canvas_
 mod tests {
     use super::*;
 
-    fn mk_box(x: i32, y: i32, w: u32, h: u32, text: &str) -> InPlaceBox {
+    fn mk_box(x: i32, y: i32, w: u32, h: u32, text: &str, font_size_px: f32) -> InPlaceBox {
         InPlaceBox {
             rect: ScreenRect {
                 x,
@@ -86,19 +100,34 @@ mod tests {
             text: text.to_string(),
             bg_rgb: (0, 0, 0),
             fg_rgb: (255, 255, 255),
+            font_size_px,
         }
     }
 
     #[test]
-    fn expands_box_without_overlapping_right_neighbor() {
+    fn expands_narrow_box_without_overlapping_right_neighbor() {
         let mut boxes = vec![
-            mk_box(10, 10, 40, 16, "Settings"),
-            mk_box(70, 10, 60, 16, "Cancel"),
+            mk_box(10, 10, 32, 16, "Settings", 14.0),
+            mk_box(70, 10, 60, 16, "Cancel", 14.0),
         ];
         expand_boxes_for_english(&mut boxes, 400, 200);
-        assert!(boxes[0].rect.width > 40);
-        assert!(boxes[0].rect.right() <= 66);
-        assert!(boxes[0].rect.height >= 20);
+        assert!(boxes[0].rect.width > 32);
+        assert!(boxes[0].rect.right() <= 67);
         assert!(boxes[1].rect.right() <= 400);
+    }
+
+    #[test]
+    fn keeps_already_fitting_box_at_exact_ocr_coords() {
+        let mut boxes = vec![mk_box(20, 30, 140, 22, "Save", 14.0)];
+        expand_boxes_for_english(&mut boxes, 400, 200);
+        assert_eq!(
+            boxes[0].rect,
+            ScreenRect {
+                x: 20,
+                y: 30,
+                width: 140,
+                height: 22
+            }
+        );
     }
 }

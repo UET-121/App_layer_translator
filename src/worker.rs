@@ -53,7 +53,10 @@ pub async fn run_worker(
         Duration::from_millis(initial_cfg.debounce_ms),
     );
     let mut deduper = TextDeduper::new(0.92);
-    let mut snapshot_cache = SnapshotCache::new(24);
+    let mut snapshot_cache = SnapshotCache::with_limits(
+        initial_cfg.snapshot_cache_max_entries,
+        (initial_cfg.snapshot_cache_max_mb as usize) * 1024 * 1024,
+    );
 
     let mut offline = build_offline_translator(&initial_cfg);
     let mut router = build_router(&initial_cfg, offline.clone(), &ui_tx, &wakeup);
@@ -98,12 +101,27 @@ pub async fn run_worker(
                         offline = build_offline_translator(&new_cfg);
                         router = build_router(&new_cfg, offline.clone(), &ui_tx, &wakeup);
                         ocr_backend = build_ocr_backend(&new_cfg, &ui_tx, &wakeup);
-                        snapshot_cache.clear();
+                        snapshot_cache.update_limits(
+                            new_cfg.snapshot_cache_max_entries,
+                            (new_cfg.snapshot_cache_max_mb as usize) * 1024 * 1024,
+                        );
                         if need_new_poll {
                             poll_interval = tokio::time::interval(Duration::from_millis(new_cfg.poll_interval_ms));
                             poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         }
                         initial_cfg = new_cfg;
+                    }
+                    AppCommand::ClearCache => {
+                        router.clear_cache();
+                        snapshot_cache.clear();
+                        gate.reset();
+                        deduper.reset();
+                        emit(&ui_tx, &wakeup, UiEvent::StatusText("Cache cleared".into()));
+                        emit(
+                            &ui_tx,
+                            &wakeup,
+                            UiEvent::ModelDownloadStatus("Cache cleared (RAM + disk)".into()),
+                        );
                     }
                     AppCommand::DownloadOnnxModels => {
                         let tx = ui_tx.clone();
@@ -273,6 +291,7 @@ async fn process_region_frame(
                         text: tr.clone(),
                         bg_rgb,
                         fg_rgb,
+                        font_size_px: blk.font_size_px,
                     }
                 })
                 .collect();
@@ -420,6 +439,7 @@ async fn handle_scan_window(
                             text: tr,
                             bg_rgb,
                             fg_rgb,
+                            font_size_px: blk.font_size_px,
                         }
                     })
                     .collect();
@@ -595,11 +615,19 @@ fn build_router(
         TranslatorEngineKind::Offline => offline.clone(),
     };
 
-    HybridRouter::new(
+    let cache_path = if cfg.persist_translation_cache {
+        Some(AppConfig::translation_cache_path())
+    } else {
+        None
+    };
+
+    HybridRouter::with_disk_cache(
         primary,
         Some(offline),
         cfg.offline_fallback_enabled,
-        2048,
+        cfg.cache_max_entries,
+        (cfg.cache_max_mb as usize) * 1024 * 1024,
+        cache_path,
     )
 }
 

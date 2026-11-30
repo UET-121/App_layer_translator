@@ -12,12 +12,15 @@ pub struct OcrLine {
     pub text: String,
     pub confidence: f32,
     pub bbox: ScreenRect,
+    pub font_size_px: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OcrBlock {
     pub text: String,
     pub bbox: ScreenRect,
+    pub font_size_px: f32,
+    pub line_count: usize,
 }
 
 #[derive(Debug, Error)]

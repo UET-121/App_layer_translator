@@ -194,6 +194,46 @@ pub fn scale_bgra_bilinear(frame: &BgraFrame, dst_w: u32, dst_h: u32) -> BgraFra
     BgraFrame::new(dst_w, dst_h, out)
 }
 
+/// Applies a mild 3x3 unsharp mask on BGR channels to sharpen thin or anti-aliased UI fonts
+/// before running OCR, without mutating the original snapshot.
+pub fn enhance_bgra_for_ocr(frame: &BgraFrame) -> BgraFrame {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w < 3 || h < 3 || frame.data.len() < w * h * 4 {
+        return frame.clone();
+    }
+
+    let mut out = frame.data.clone();
+    let stride = w * 4;
+    let amount = 0.35f32;
+
+    for y in 1..(h - 1) {
+        let row = y * stride;
+        let row_up = (y - 1) * stride;
+        let row_dn = (y + 1) * stride;
+        for x in 1..(w - 1) {
+            let idx = row + x * 4;
+            for c in 0..3 {
+                let sum = frame.data[row_up + (x - 1) * 4 + c] as i32
+                    + frame.data[row_up + x * 4 + c] as i32
+                    + frame.data[row_up + (x + 1) * 4 + c] as i32
+                    + frame.data[row + (x - 1) * 4 + c] as i32
+                    + frame.data[idx + c] as i32
+                    + frame.data[row + (x + 1) * 4 + c] as i32
+                    + frame.data[row_dn + (x - 1) * 4 + c] as i32
+                    + frame.data[row_dn + x * 4 + c] as i32
+                    + frame.data[row_dn + (x + 1) * 4 + c] as i32;
+                let center = frame.data[idx + c] as f32;
+                let blur = sum as f32 / 9.0;
+                let sharp = center + amount * (center - blur);
+                out[idx + c] = sharp.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    BgraFrame::new(frame.width, frame.height, out)
+}
+
 /// Crops a sub-rectangle from a `BgraFrame`. Coordinates are relative to `frame`.
 pub fn crop_bgra(frame: &BgraFrame, rect: ScreenRect) -> Option<BgraFrame> {
     let x0 = rect.x.max(0) as u32;
@@ -276,22 +316,44 @@ pub struct CachedSnapshot {
 }
 
 /// Per-app/per-region visual snapshot cache keyed by `(target_hwnd, region_key)` and matched
-/// via perceptual frame dHash so returning to a previously seen app screen replays the exact
-/// snapshot + translated boxes with 0 OCR and 0 network calls.
+/// via perceptual frame dHash with strict entry-count and byte-size ceilings.
 pub struct SnapshotCache {
     entries: LruCache<(isize, u64), Vec<(u64, CachedSnapshot)>>,
+    max_entries: usize,
+    max_bytes: usize,
+    total_snapshots: usize,
+    current_bytes: usize,
     max_per_key: usize,
     max_hamming: u32,
 }
 
 impl SnapshotCache {
-    pub fn new(capacity: usize) -> Self {
-        let cap = NonZeroUsize::new(capacity.max(4)).unwrap();
+    pub fn new(max_entries: usize) -> Self {
+        Self::with_limits(max_entries, 48 * 1024 * 1024)
+    }
+
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        let clamped_entries = max_entries.max(4);
+        let cap = NonZeroUsize::new(clamped_entries).unwrap();
         Self {
             entries: LruCache::new(cap),
+            max_entries: clamped_entries,
+            max_bytes: max_bytes.max(1024),
+            total_snapshots: 0,
+            current_bytes: 0,
             max_per_key: 4,
             max_hamming: 3,
         }
+    }
+
+    pub fn update_limits(&mut self, max_entries: usize, max_bytes: usize) {
+        self.max_entries = max_entries.max(4);
+        self.max_bytes = max_bytes.max(1024);
+        self.evict_to_limits();
+    }
+
+    pub fn stats(&self) -> (usize, usize) {
+        (self.total_snapshots, self.current_bytes)
     }
 
     pub fn lookup(&mut self, target_hwnd: isize, region_key: u64, hash: u64) -> Option<CachedSnapshot> {
@@ -310,21 +372,54 @@ impl SnapshotCache {
     }
 
     pub fn insert(&mut self, target_hwnd: isize, region_key: u64, hash: u64, snap: CachedSnapshot) {
+        let snap_bytes = snap.snapshot.data.len();
+        if snap_bytes > self.max_bytes {
+            return;
+        }
+
         if let Some(list) = self.entries.get_mut(&(target_hwnd, region_key)) {
             if let Some(pos) = list.iter().position(|(h, _)| *h == hash) {
-                list.remove(pos);
+                let removed = list.remove(pos);
+                self.total_snapshots = self.total_snapshots.saturating_sub(1);
+                self.current_bytes = self.current_bytes.saturating_sub(removed.1.snapshot.data.len());
             }
             if list.len() >= self.max_per_key {
-                list.remove(0);
+                let removed = list.remove(0);
+                self.total_snapshots = self.total_snapshots.saturating_sub(1);
+                self.current_bytes = self.current_bytes.saturating_sub(removed.1.snapshot.data.len());
             }
             list.push((hash, snap));
-        } else {
-            self.entries.put((target_hwnd, region_key), vec![(hash, snap)]);
+        } else if let Some((_, evicted_list)) =
+            self.entries.push((target_hwnd, region_key), vec![(hash, snap)])
+        {
+            for (_, ev) in evicted_list {
+                self.total_snapshots = self.total_snapshots.saturating_sub(1);
+                self.current_bytes = self.current_bytes.saturating_sub(ev.snapshot.data.len());
+            }
         }
+
+        self.total_snapshots += 1;
+        self.current_bytes += snap_bytes;
+        self.evict_to_limits();
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.total_snapshots = 0;
+        self.current_bytes = 0;
+    }
+
+    fn evict_to_limits(&mut self) {
+        while self.total_snapshots > self.max_entries || self.current_bytes > self.max_bytes {
+            if let Some((_, evicted_list)) = self.entries.pop_lru() {
+                for (_, ev) in evicted_list {
+                    self.total_snapshots = self.total_snapshots.saturating_sub(1);
+                    self.current_bytes = self.current_bytes.saturating_sub(ev.snapshot.data.len());
+                }
+            } else {
+                break;
+            }
+        }
     }
 }
 
@@ -494,5 +589,61 @@ mod tests {
         assert!(cache.lookup(42, 0, h1).is_some());
         // Different app HWND must not hit
         assert!(cache.lookup(99, 0, h1).is_none());
+    }
+
+    #[test]
+    fn enhance_bgra_sharpens_edges_and_preserves_size() {
+        let mut data = vec![100u8; 8 * 8 * 4];
+        for y in 2..6 {
+            for x in 2..6 {
+                let idx = (y * 8 + x) * 4;
+                data[idx] = 200;
+                data[idx + 1] = 200;
+                data[idx + 2] = 200;
+                data[idx + 3] = 255;
+            }
+        }
+        let frame = BgraFrame::new(8, 8, data);
+        let sharp = enhance_bgra_for_ocr(&frame);
+        assert_eq!(sharp.width, 8);
+        assert_eq!(sharp.height, 8);
+        // Edge pixel at (2, 2) has dark neighbors -> boosted above 200
+        assert!(sharp.pixel_rgb(2, 2).unwrap().0 > 200);
+        // Interior pixel at (3, 3) is uniform -> unchanged at 200
+        assert_eq!(sharp.pixel_rgb(3, 3).unwrap().0, 200);
+    }
+
+    #[test]
+    fn snapshot_cache_evicts_when_exceeding_byte_cap() {
+        let frame_bytes = 32 * 32 * 4; // 4096 bytes each
+        let mut cache = SnapshotCache::with_limits(16, 9000); // fits at most 2 snapshots
+
+        for id in 1..=4isize {
+            let f = Arc::new(BgraFrame::new(32, 32, vec![id as u8; frame_bytes]));
+            cache.insert(
+                id,
+                0,
+                id as u64,
+                CachedSnapshot {
+                    target_hwnd: id,
+                    window_rect: ScreenRect {
+                        x: 0,
+                        y: 0,
+                        width: 32,
+                        height: 32,
+                    },
+                    offset_in_window: (0, 0),
+                    boxes: vec![],
+                    snapshot: f,
+                    badge: "Test".to_string(),
+                },
+            );
+        }
+
+        let (count, bytes) = cache.stats();
+        assert!(count <= 2);
+        assert!(bytes <= 9000);
+        assert!(cache.lookup(1, 0, 1).is_none());
+        assert!(cache.lookup(4, 0, 4).is_some());
     }
 }
