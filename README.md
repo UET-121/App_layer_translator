@@ -59,6 +59,31 @@ Workflow [.github/workflows/build-windows.yml](.github/workflows/build-windows.y
 - Trên mỗi lần `push` (`main`/`master`) hoặc `pull_request`: tự động kiểm thử unit test, build `.exe` và upload artifact `app-layer-translator-windows-x64` (lưu 30 ngày).
 - Khi push tag phiên bản (`git tag v0.1.0 && git push origin v0.1.0`): tự động phát hành **GitHub Release** đính kèm `.exe`, `.zip` và `SHA256SUMS.txt`.
 
+## Ký Số Ứng Dụng (Khắc Phục Cảnh Báo Unknown Publisher Trên Windows)
+
+File `.exe` đã nhúng sẵn `trustInfo` (`asInvoker`), khai báo tương thích Windows 10/11 và `VERSIONINFO` (`CompanyName = Le Thien Duc`, `ProductName = App Layer Translator`). Để Windows Defender SmartScreen hiển thị đúng tên **Publisher** và không bật popup *"Unknown publisher"*, cần đính kèm chữ ký số **Authenticode** lúc build:
+
+### Cách 1: Miễn phí cho máy cá nhân / nội bộ (Self-Signed Code Signing)
+1. **Tạo chứng chỉ ký số** (1 lần duy nhất):
+   ```powershell
+   # Trên Windows PowerShell:
+   .\scripts\create-signing-cert.ps1 -Publisher "Le Thien Duc"
+   # Hoặc trên Linux/WSL2:
+   ./scripts/create-signing-cert.sh "Le Thien Duc"
+   ```
+   Lệnh tạo ra `certs/codesign.pfx` (giữ bí mật) và `certs/publisher.cer` (public).
+2. **Cho phép Windows tin cậy Publisher này** (1 lần trên mỗi máy chạy app):
+   ```powershell
+   .\scripts\trust-publisher.ps1
+   ```
+   *(Cài `certs/publisher.cer` vào `Cert:\CurrentUser\Root` và `TrustedPublisher`).*
+3. **Build có ký số tự động**:
+   - Local Docker: chạy `.\scripts\build-windows.ps1` (hoặc `./scripts/build-windows.sh`) — script tự động nhận `certs/codesign.pfx` và ký bằng `osslsigncode`.
+   - GitHub Actions: thêm 2 Repository Secrets (`WINDOWS_SIGN_PFX_B64` = nội dung file `certs/codesign.pfx.b64.txt`, và `WINDOWS_SIGN_PFX_PASSWORD` nếu có đặt mật khẩu).
+
+### Cách 2: Phát hành công khai cho mọi máy Windows
+Để không cần chạy `trust-publisher.ps1` trên máy người dùng khác, sử dụng chứng chỉ Code Signing từ CA được Microsoft tin cậy (ví dụ **Azure Trusted Signing**, DigiCert, Sectigo) ở định dạng `.pfx` và nạp vào 2 GitHub Secrets `WINDOWS_SIGN_PFX_B64` và `WINDOWS_SIGN_PFX_PASSWORD`.
+
 ## Build Trực Tiếp Trên Windows (Tùy Chọn)
 
 Yêu cầu: Cài Rust (`rustup` + MSVC Build Tools) trên Windows.

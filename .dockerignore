@@ -1,9 +1,15 @@
 /target/
 /dist/
+/certs/
 /.git/
 /.vscode/
 /models/
 *.exe
 *.zip
 *.pdb
+*.pfx
+*.p12
+*.key
+*.pass
+*.cer
 .env

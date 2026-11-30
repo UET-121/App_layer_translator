@@ -85,7 +85,7 @@ impl SettingsDialog {
                 160,
                 120,
                 470,
-                470,
+                484,
                 None,
                 None,
                 hinstance,
@@ -187,9 +187,9 @@ impl SettingsDialog {
                     .collect();
                 format!("Installed WinRT: {}", tags.join(", "))
             };
-            let lbl_download_status = make_label(hwnd, hinstance, font, &lang_hint, 165, y, 275, 18)?;
+            let lbl_download_status = make_label(hwnd, hinstance, font, &lang_hint, 165, y, 275, 32)?;
 
-            y += 26;
+            y += 38;
             make_label(hwnd, hinstance, font, "Poll Interval (ms):", 16, y + 3, 140, 20)?;
             let edit_poll_ms = make_edit(hwnd, hinstance, font, &cfg.poll_interval_ms.to_string(), 165, y, 80, 22, ID_EDIT_POLL_MS, false)?;
 

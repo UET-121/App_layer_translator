@@ -1,9 +1,15 @@
 /target/
 /dist/
+/certs/
 **/*.rs.bk
 *.exe
 *.zip
 *.pdb
 *.dll
+*.pfx
+*.p12
+*.key
+*.pass
+*.cer
 models/
 .env

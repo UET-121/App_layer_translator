@@ -468,7 +468,12 @@ async fn handle_scan_window(
 
 async fn download_models_task(ui_tx: UnboundedSender<UiEvent>, wakeup: Arc<dyn UiWakeup>) {
     let dir = AppConfig::models_dir();
-    let client = match reqwest::Client::builder().timeout(Duration::from_secs(60)).build() {
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .user_agent("app-layer-translator/0.1")
+        .build()
+    {
         Ok(c) => c,
         Err(e) => {
             emit(
@@ -485,22 +490,43 @@ async fn download_models_task(ui_tx: UnboundedSender<UiEvent>, wakeup: Arc<dyn U
         emit(
             &ui_tx,
             &wakeup,
-            UiEvent::ModelDownloadStatus(format!("Downloading {}/{}: {}...", idx + 1, specs.len(), spec.name)),
+            UiEvent::ModelDownloadStatus(format!(
+                "Downloading {}/{}: {}...",
+                idx + 1,
+                specs.len(),
+                spec.name
+            )),
         );
         if let Err(e) = download_model_with_sha256(&client, spec, &dir).await {
+            let detail = match &e {
+                crate::ocr::OcrError::Http(he) => {
+                    if let Some(status) = he.status() {
+                        format!("HTTP {status}")
+                    } else if he.is_timeout() {
+                        "Timed out".to_string()
+                    } else if he.is_connect() {
+                        "TLS/connect error".to_string()
+                    } else {
+                        he.to_string()
+                    }
+                }
+                other => other.to_string(),
+            };
             emit(
                 &ui_tx,
                 &wakeup,
-                UiEvent::ModelDownloadStatus(format!("Failed {}: {e}", spec.filename)),
+                UiEvent::ModelDownloadStatus(format!("Failed {}: {detail}", spec.filename)),
             );
             return;
         }
     }
-    emit(
-        &ui_tx,
-        &wakeup,
-        UiEvent::ModelDownloadStatus("ONNX models ready!".to_string()),
-    );
+
+    let done_msg = if cfg!(feature = "onnx-ocr") {
+        "ONNX models ready!".to_string()
+    } else {
+        "Models saved (this build uses WinRT OCR; build with onnx-ocr to run ONNX)".to_string()
+    };
+    emit(&ui_tx, &wakeup, UiEvent::ModelDownloadStatus(done_msg));
 }
 
 fn build_offline_translator(cfg: &AppConfig) -> Arc<OfflineTranslator> {

@@ -3,10 +3,23 @@
   <assemblyIdentity
     version="0.1.0.0"
     processorArchitecture="*"
-    name="AppLayerTranslator"
+    name="LeThienDuc.AppLayerTranslator"
     type="win32"
   />
-  <description>Lightweight Realtime Overlay Translator</description>
+  <description>App Layer Translator — Lightweight Realtime Overlay Translator</description>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 / Windows 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>

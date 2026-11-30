@@ -7,6 +7,7 @@ services:
     working_dir: /app
     environment:
       CARGO_FEATURES: "${CARGO_FEATURES:-}"
+      SIGN_PASSWORD: "${SIGN_PASSWORD:-}"
     volumes:
       - .:/app
       - ./dist:/out
@@ -32,7 +33,31 @@ services:
           exit 1
         fi
         mkdir -p /out
-        cp "$$EXE" /out/app-layer-translator.exe
+        rm -f /out/app-layer-translator.exe
+        if [ -s /app/certs/codesign.pfx ]; then
+          echo "Signing executable with /app/certs/codesign.pfx..."
+          if ! osslsigncode sign \
+            -pkcs12 /app/certs/codesign.pfx \
+            -pass "$$SIGN_PASSWORD" \
+            -h sha256 \
+            -n "App Layer Translator" \
+            -t "http://timestamp.digicert.com" \
+            -in "$$EXE" \
+            -out /out/app-layer-translator.exe; then
+            rm -f /out/app-layer-translator.exe
+            osslsigncode sign \
+              -pkcs12 /app/certs/codesign.pfx \
+              -pass "$$SIGN_PASSWORD" \
+              -h sha256 \
+              -n "App Layer Translator" \
+              -in "$$EXE" \
+              -out /out/app-layer-translator.exe
+          fi
+          osslsigncode verify -in /out/app-layer-translator.exe || true
+        else
+          echo "No /app/certs/codesign.pfx found; shipping unsigned binary."
+          cp "$$EXE" /out/app-layer-translator.exe
+        fi
         cp README.md /out/README.md
         (cd /out && zip -9 app-layer-translator-windows-x64.zip app-layer-translator.exe README.md)
         rm -f /out/README.md

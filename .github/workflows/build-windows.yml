@@ -30,6 +30,23 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Prepare optional Authenticode signing secrets
+        env:
+          PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_B64 }}
+          PFX_PASS: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : > "${{ runner.temp }}/sign.pfx"
+          : > "${{ runner.temp }}/sign.pass"
+          chmod 600 "${{ runner.temp }}/sign.pfx" "${{ runner.temp }}/sign.pass"
+          if [ -n "$PFX_B64" ]; then
+            printf '%s' "$PFX_B64" | base64 -d > "${{ runner.temp }}/sign.pfx"
+            printf '%s' "$PFX_PASS" > "${{ runner.temp }}/sign.pass"
+            echo "Authenticode signing secret loaded."
+          else
+            echo "WINDOWS_SIGN_PFX_B64 not set; building unsigned EXE."
+          fi
+
       - name: Cross-compile Windows EXE via Docker
         uses: docker/build-push-action@v6
         with:
@@ -38,9 +55,16 @@ jobs:
           target: export
           build-args: |
             CARGO_FEATURES=${{ github.event.inputs.cargo_features || '' }}
+          secret-files: |
+            sign_pfx=${{ runner.temp }}/sign.pfx
+            sign_pass=${{ runner.temp }}/sign.pass
           outputs: type=local,dest=./dist
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Clean up temporary signing files
+        if: always()
+        run: rm -f "${{ runner.temp }}/sign.pfx" "${{ runner.temp }}/sign.pass"
 
       - name: Verify build outputs
         run: |

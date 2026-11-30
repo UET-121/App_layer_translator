@@ -12,7 +12,7 @@ use crate::ocr::{OcrBackend, OcrError, OcrLine};
 pub struct ModelSpec {
     pub name: &'static str,
     pub filename: &'static str,
-    pub url: &'static str,
+    pub urls: &'static [&'static str],
     /// Optional lowercase hex SHA-256 checksum; if non-empty, verified strictly before activating model.
     pub sha256: &'static str,
 }
@@ -23,19 +23,28 @@ pub fn default_ppocr_specs() -> [ModelSpec; 3] {
         ModelSpec {
             name: "PP-OCRv4 Detection",
             filename: "ch_PP-OCRv4_det_infer.onnx",
-            url: "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+            urls: &[
+                "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+                "https://hf-mirror.com/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+            ],
             sha256: "",
         },
         ModelSpec {
             name: "PP-OCRv4 Recognition",
             filename: "ch_PP-OCRv4_rec_infer.onnx",
-            url: "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx",
+            urls: &[
+                "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx",
+                "https://hf-mirror.com/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx",
+            ],
             sha256: "",
         },
         ModelSpec {
             name: "PP-OCR Keys Dictionary",
             filename: "ppocr_keys_v1.txt",
-            url: "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ppocr_keys_v1.txt",
+            urls: &[
+                "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/ppocr_keys_v1.txt",
+                "https://cdn.jsdelivr.net/gh/PaddlePaddle/PaddleOCR@main/ppocr/utils/ppocr_keys_v1.txt",
+            ],
             sha256: "",
         },
     ]
@@ -76,13 +85,28 @@ pub async fn download_model_with_sha256(
     }
 
     let tmp_path = dest_dir.join(format!("{}.part", spec.filename));
-    let mut resp = client.get(spec.url).send().await?.error_for_status()?;
-    let mut file = File::create(&tmp_path)?;
-    while let Some(chunk) = resp.chunk().await? {
-        file.write_all(&chunk)?;
+    let mut last_err: Option<OcrError> = None;
+    let mut downloaded = false;
+
+    for url in spec.urls {
+        let _ = std::fs::remove_file(&tmp_path);
+        match download_to_path(client, url, &tmp_path).await {
+            Ok(()) => {
+                downloaded = true;
+                break;
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                last_err = Some(e);
+            }
+        }
     }
-    file.flush()?;
-    drop(file);
+
+    if !downloaded {
+        return Err(last_err.unwrap_or_else(|| {
+            OcrError::Inference(format!("No download URLs configured for {}", spec.filename))
+        }));
+    }
 
     if !spec.sha256.trim().is_empty() {
         let actual = compute_sha256(&tmp_path)?;
@@ -97,8 +121,25 @@ pub async fn download_model_with_sha256(
         }
     }
 
+    if final_path.exists() {
+        let _ = std::fs::remove_file(&final_path);
+    }
     std::fs::rename(&tmp_path, &final_path)?;
     Ok(final_path)
+}
+
+async fn download_to_path(
+    client: &reqwest::Client,
+    url: &str,
+    tmp_path: &Path,
+) -> Result<(), OcrError> {
+    let mut resp = client.get(url).send().await?.error_for_status()?;
+    let mut file = File::create(tmp_path)?;
+    while let Some(chunk) = resp.chunk().await? {
+        file.write_all(&chunk)?;
+    }
+    file.flush()?;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -531,5 +572,21 @@ mod tests {
         assert!(verify_sha256(&tmp, &digest).expect("verify ok"));
         assert!(!verify_sha256(&tmp, "00000000").expect("verify mismatch"));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn default_specs_have_valid_https_urls_and_fallbacks() {
+        let specs = default_ppocr_specs();
+        assert_eq!(specs.len(), 3);
+        for spec in &specs {
+            assert!(spec.urls.len() >= 2, "missing mirror for {}", spec.filename);
+            for url in spec.urls {
+                assert!(url.starts_with("https://"), "non-HTTPS url: {url}");
+                assert!(
+                    !url.contains("PP-OCRv4/ppocr_keys_v1.txt"),
+                    "broken 404 path found: {url}"
+                );
+            }
+        }
     }
 }

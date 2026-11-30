@@ -5,6 +5,8 @@ FROM rust:1-bookworm AS toolchain
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc-mingw-w64-x86-64 \
     binutils-mingw-w64-x86-64 \
+    osslsigncode \
+    openssl \
     zip \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -36,8 +38,10 @@ RUN if [ -n "$CARGO_FEATURES" ]; then \
         cargo build --release --locked --target x86_64-pc-windows-gnu; \
     fi
 
-# Verify the binary has zero extra MinGW runtime DLL dependencies for clean Windows shipping.
-RUN set -eu; \
+# Verify standalone imports, optionally sign with Authenticode secret, and package outputs.
+RUN --mount=type=secret,id=sign_pfx,required=false \
+    --mount=type=secret,id=sign_pass,required=false \
+    set -eu; \
     EXE="target/x86_64-pc-windows-gnu/release/app-layer-translator.exe"; \
     test -f "$EXE"; \
     IMPORTS="$(x86_64-w64-mingw32-objdump -p "$EXE" | grep 'DLL Name:' || true)"; \
@@ -47,7 +51,44 @@ RUN set -eu; \
         exit 1; \
     fi; \
     mkdir -p /out; \
-    cp "$EXE" /out/app-layer-translator.exe; \
+    if [ -s /run/secrets/sign_pfx ]; then \
+        PASS=""; \
+        if [ -f /run/secrets/sign_pass ]; then \
+            PASS="$(tr -d '\r\n' < /run/secrets/sign_pass)"; \
+        fi; \
+        echo "Signing executable with Authenticode certificate..."; \
+        if ! osslsigncode sign \
+            -pkcs12 /run/secrets/sign_pfx \
+            -pass "$PASS" \
+            -h sha256 \
+            -n "App Layer Translator" \
+            -t "http://timestamp.digicert.com" \
+            -in "$EXE" \
+            -out /out/app-layer-translator.exe; then \
+            rm -f /out/app-layer-translator.exe; \
+            if ! osslsigncode sign \
+                -pkcs12 /run/secrets/sign_pfx \
+                -pass "$PASS" \
+                -h sha256 \
+                -n "App Layer Translator" \
+                -t "http://timestamp.sectigo.com" \
+                -in "$EXE" \
+                -out /out/app-layer-translator.exe; then \
+                rm -f /out/app-layer-translator.exe; \
+                osslsigncode sign \
+                    -pkcs12 /run/secrets/sign_pfx \
+                    -pass "$PASS" \
+                    -h sha256 \
+                    -n "App Layer Translator" \
+                    -in "$EXE" \
+                    -out /out/app-layer-translator.exe; \
+            fi; \
+        fi; \
+        osslsigncode verify -in /out/app-layer-translator.exe || true; \
+    else \
+        echo "No Authenticode secret provided; shipping unsigned binary."; \
+        cp "$EXE" /out/app-layer-translator.exe; \
+    fi; \
     cp README.md /out/README.md; \
     (cd /out && zip -9 app-layer-translator-windows-x64.zip app-layer-translator.exe README.md); \
     rm -f /out/README.md; \
