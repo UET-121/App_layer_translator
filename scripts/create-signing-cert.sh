@@ -6,17 +6,21 @@ cd "$ROOT_DIR"
 
 PUBLISHER_CN="${1:-Le Thien Duc}"
 PFX_PASSWORD="${SIGN_PASSWORD:-}"
+OUT_DIR="${CERT_OUT_DIR:-certs}"
 
 if ! command -v openssl >/dev/null 2>&1; then
   echo "ERROR: openssl is required." >&2
   exit 1
 fi
 
-mkdir -p certs
-chmod 700 certs
+mkdir -p "$OUT_DIR"
+chmod 700 "$OUT_DIR"
 
 TMP_CONF="$(mktemp)"
-trap 'rm -f "$TMP_CONF"' EXIT
+cleanup() {
+  rm -f "$TMP_CONF" "${OUT_DIR}/codesign.key" "${OUT_DIR}/publisher.pem"
+}
+trap cleanup EXIT
 
 cat > "$TMP_CONF" <<EOF
 [req]
@@ -39,28 +43,23 @@ EOF
 
 openssl req -x509 -newkey rsa:4096 -sha256 -days 1825 -nodes \
   -config "$TMP_CONF" \
-  -keyout certs/codesign.key \
-  -out certs/publisher.pem
+  -keyout "${OUT_DIR}/codesign.key" \
+  -out "${OUT_DIR}/publisher.pem"
 
-openssl x509 -in certs/publisher.pem -outform DER -out certs/publisher.cer
-rm -f certs/publisher.pem
+openssl x509 -in "${OUT_DIR}/publisher.pem" -outform DER -out "${OUT_DIR}/publisher.cer"
 
 openssl pkcs12 -export \
-  -inkey certs/codesign.key \
-  -in certs/publisher.cer \
-  -inform DER \
+  -inkey "${OUT_DIR}/codesign.key" \
+  -in "${OUT_DIR}/publisher.pem" \
   -name "$PUBLISHER_CN" \
-  -out certs/codesign.pfx \
+  -out "${OUT_DIR}/codesign.pfx" \
   -passout "pass:${PFX_PASSWORD}"
 
-chmod 600 certs/codesign.key certs/codesign.pfx
-rm -f certs/codesign.key
+chmod 600 "${OUT_DIR}/codesign.pfx"
+base64 -w 0 "${OUT_DIR}/codesign.pfx" > "${OUT_DIR}/codesign.pfx.b64.txt"
+chmod 600 "${OUT_DIR}/codesign.pfx.b64.txt"
 
 echo "Created:"
-echo "  - certs/codesign.pfx   (private signing certificate - keep secret!)"
-echo "  - certs/publisher.cer  (public certificate - import via scripts/trust-publisher.ps1)"
-echo ""
-echo "To configure GitHub Actions signing secrets:"
-echo "  1) WINDOWS_SIGN_PFX_B64:"
-echo "     base64 -w 0 certs/codesign.pfx"
-echo "  2) WINDOWS_SIGN_PFX_PASSWORD: (the password you used, or empty if none)"
+echo "  - ${OUT_DIR}/codesign.pfx         (private signing certificate - keep secret!)"
+echo "  - ${OUT_DIR}/publisher.cer        (public certificate - import via scripts/trust-publisher.ps1)"
+echo "  - ${OUT_DIR}/codesign.pfx.b64.txt (base64 for GitHub Secret WINDOWS_SIGN_PFX_B64)"
