@@ -1,0 +1,9 @@
+/target/
+/dist/
+**/*.rs.bk
+*.exe
+*.zip
+*.pdb
+*.dll
+models/
+.env

@@ -1,0 +1,9 @@
+/target/
+/dist/
+/.git/
+/.vscode/
+/models/
+*.exe
+*.zip
+*.pdb
+.env

@@ -1,0 +1,45 @@
+services:
+  build-windows:
+    build:
+      context: .
+      dockerfile: Dockerfile.windows
+      target: toolchain
+    working_dir: /app
+    environment:
+      CARGO_FEATURES: "${CARGO_FEATURES:-}"
+    volumes:
+      - .:/app
+      - ./dist:/out
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-git:/usr/local/cargo/git
+      - cargo-target:/app/target
+    command:
+      - /bin/bash
+      - -lc
+      - |
+        set -euo pipefail
+        cargo test --locked
+        if [ -n "$$CARGO_FEATURES" ]; then
+          cargo build --release --locked --target x86_64-pc-windows-gnu --features "$$CARGO_FEATURES"
+        else
+          cargo build --release --locked --target x86_64-pc-windows-gnu
+        fi
+        EXE="target/x86_64-pc-windows-gnu/release/app-layer-translator.exe"
+        IMPORTS="$$(x86_64-w64-mingw32-objdump -p "$$EXE" | grep 'DLL Name:' || true)"
+        echo "$$IMPORTS"
+        if echo "$$IMPORTS" | grep -qiE 'libgcc|libwinpthread|libstdc\+\+'; then
+          echo "ERROR: Unexpected MinGW runtime DLL dependency detected!" >&2
+          exit 1
+        fi
+        mkdir -p /out
+        cp "$$EXE" /out/app-layer-translator.exe
+        cp README.md /out/README.md
+        (cd /out && zip -9 app-layer-translator-windows-x64.zip app-layer-translator.exe README.md)
+        rm -f /out/README.md
+        (cd /out && sha256sum app-layer-translator.exe app-layer-translator-windows-x64.zip > SHA256SUMS.txt)
+        ls -lh /out
+
+volumes:
+  cargo-registry:
+  cargo-git:
+  cargo-target:
