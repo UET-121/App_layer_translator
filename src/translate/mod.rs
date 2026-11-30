@@ -187,6 +187,10 @@ impl HybridRouter {
         }
     }
 
+    pub fn cache_stats(&self) -> (usize, usize) {
+        self.cache.lock().map(|g| g.stats()).unwrap_or((0, 0))
+    }
+
     pub async fn translate_blocks(
         &self,
         texts: &[String],
@@ -257,22 +261,30 @@ impl HybridRouter {
             }
         };
 
-        {
+        if !used_fallback {
             let mut cache = self
                 .cache
                 .lock()
                 .map_err(|_| TranslateError::Unavailable("Cache lock poisoned".to_string()))?;
 
             for (src, dst) in missing_unique.iter().zip(translated_missing.iter()) {
-                cache.put(src, dst.clone());
+                if !dst.trim().is_empty()
+                    && !crate::translate::google_free::is_untranslated_foreign(src, dst)
+                {
+                    cache.put(src, dst.clone());
+                }
             }
         }
 
         for (i, text) in texts.iter().enumerate() {
             if results[i].is_none() {
                 let key = text.trim();
-                let idx = missing_map[key];
-                results[i] = Some(translated_missing[idx].clone());
+                let translated = missing_map
+                    .get(key)
+                    .and_then(|&idx| translated_missing.get(idx))
+                    .cloned()
+                    .unwrap_or_else(|| text.clone());
+                results[i] = Some(translated);
             }
         }
 
@@ -389,6 +401,32 @@ mod tests {
         assert_eq!(out.used_engine, "OfflineFallback");
         assert_eq!(out.translations, vec!["EN(テスト)"]);
         assert_eq!(fallback.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn router_does_not_cache_fallback_results() {
+        let primary = Arc::new(MockFailTranslator);
+        let fallback = Arc::new(MockOkTranslator {
+            calls: AtomicUsize::new(0),
+            label: "OfflineFallback",
+        });
+        let router = HybridRouter::new(primary, Some(fallback.clone()), true, 64);
+
+        let out1 = router
+            .translate_blocks(&["メニュー".into()])
+            .await
+            .expect("fallback succeeds");
+        assert!(out1.used_fallback);
+        assert_eq!(router.cache_stats().0, 0);
+
+        // Next request must NOT hit stale fallback cache; it invokes fallback again.
+        let out2 = router
+            .translate_blocks(&["メニュー".into()])
+            .await
+            .expect("fallback called again");
+        assert!(out2.used_fallback);
+        assert_eq!(out2.cache_hits, 0);
+        assert_eq!(fallback.calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

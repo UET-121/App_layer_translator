@@ -59,7 +59,7 @@ impl WinRtOcrBackend {
                 }
             }
 
-            for lang_tag in ordered.into_iter().take(4) {
+            for lang_tag in ordered.into_iter().take(2) {
                 if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(&lang_tag)) {
                     if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
                         engines.push((lang_tag, engine));
@@ -212,21 +212,30 @@ impl OcrBackend for WinRtOcrBackend {
         }
 
         let max_side = frame.width.max(frame.height);
-        // Upscale smaller UI/region captures 2x and sharpen edges so WinRT OCR detects thin/small fonts accurately,
+        // Upscale smaller UI/region captures 2x so WinRT OCR detects thin/small fonts accurately,
+        // apply 3x3 sharpening only on compact images (<= 600k px) to avoid full-screen lag,
         // and clamp oversized captures below OcrEngine::MaxImageDimension().
-        let (ocr_frame, scale_back) =
+        let (owned_frame, scale_back): (Option<BgraFrame>, f32) =
             if frame.width < 1200 && frame.height < 900 && max_side * 2 <= self.max_dim {
                 let upscaled = scale_bgra_bilinear(frame, frame.width * 2, frame.height * 2);
-                (enhance_bgra_for_ocr(&upscaled), 0.5f32)
+                let out = if (upscaled.width as usize) * (upscaled.height as usize) <= 600_000 {
+                    enhance_bgra_for_ocr(&upscaled)
+                } else {
+                    upscaled
+                };
+                (Some(out), 0.5f32)
             } else if max_side > self.max_dim {
                 let ratio = self.max_dim as f32 / max_side as f32;
                 let nw = ((frame.width as f32 * ratio).floor() as u32).max(16);
                 let nh = ((frame.height as f32 * ratio).floor() as u32).max(16);
-                (scale_bgra_bilinear(frame, nw, nh), 1.0f32 / ratio)
+                (Some(scale_bgra_bilinear(frame, nw, nh)), 1.0f32 / ratio)
+            } else if (frame.width as usize) * (frame.height as usize) <= 600_000 {
+                (Some(enhance_bgra_for_ocr(frame)), 1.0f32)
             } else {
-                (enhance_bgra_for_ocr(frame), 1.0f32)
+                (None, 1.0f32)
             };
 
+        let ocr_frame = owned_frame.as_ref().unwrap_or(frame);
         let buf = CryptographicBuffer::CreateFromByteArray(&ocr_frame.data)
             .map_err(|e| OcrError::Win32(format!("CreateFromByteArray failed: {e}")))?;
 
@@ -246,9 +255,26 @@ impl OcrBackend for WinRtOcrBackend {
                 } else {
                     merge_multi_engine_lines(&mut merged, lines);
                 }
+                if ocr_lines_sufficient(&merged) {
+                    break;
+                }
             }
         }
 
         Ok(merged)
     }
+}
+
+fn ocr_lines_sufficient(lines: &[OcrLine]) -> bool {
+    let mut alnum_count = 0usize;
+    for line in lines {
+        if crate::translate::has_non_ascii_letters(&line.text) {
+            return true;
+        }
+        alnum_count += line.text.chars().filter(|c| c.is_alphanumeric()).count();
+        if alnum_count >= 12 {
+            return true;
+        }
+    }
+    false
 }

@@ -5,11 +5,6 @@ use std::path::PathBuf;
 
 use lru::LruCache;
 
-use crate::ocr::layout::normalized_similarity;
-
-const FUZZY_MIN_CHARS: usize = 10;
-const FUZZY_SIMILARITY_THRESHOLD: f32 = 0.91;
-
 /// Normalizes a source script string for O(1) cache lookups by collapsing whitespace
 /// and normalizing common full-width punctuation variants from OCR.
 pub fn normalize_cache_key(text: &str) -> String {
@@ -131,40 +126,7 @@ impl ScriptTranslationCache {
         if norm.is_empty() {
             return None;
         }
-        if let Some(hit) = self.lru.get(&norm) {
-            return Some(hit.clone());
-        }
-
-        let norm_len = norm.chars().count();
-        if norm_len < FUZZY_MIN_CHARS {
-            return None;
-        }
-
-        let mut candidate_match: Option<(f32, String)> = None;
-        let mut evaluated = 0usize;
-        for (existing_key, val) in self.lru.iter().take(256) {
-            let ex_len = existing_key.chars().count();
-            if ex_len.abs_diff(norm_len) > 1 {
-                continue;
-            }
-            evaluated += 1;
-            let sim = normalized_similarity(&norm, existing_key);
-            if sim >= FUZZY_SIMILARITY_THRESHOLD {
-                match &candidate_match {
-                    Some((best_sim, _)) if sim <= *best_sim => {}
-                    _ => candidate_match = Some((sim, val.clone())),
-                }
-            }
-            if evaluated >= 24 {
-                break;
-            }
-        }
-
-        if let Some((_, val)) = candidate_match {
-            self.insert_ram_only(norm, val.clone());
-            return Some(val);
-        }
-        None
+        self.lru.get(&norm).cloned()
     }
 
     pub fn put(&mut self, raw_src: &str, translated: String) {
@@ -335,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_fuzzy_and_persistent_reload_work() {
+    fn exact_and_persistent_reload_work() {
         let tmp = std::env::temp_dir().join("alt_script_cache_test.tsv");
         let _ = fs::remove_file(&tmp);
 
@@ -348,8 +310,9 @@ mod tests {
                 cache.get("設定画面を保存しました。").as_deref(),
                 Some("Saved settings screen.")
             );
+            // Normalized punctuation/whitespace still hits exact key
             assert_eq!(
-                cache.get("設定画面を保存しました,").as_deref(),
+                cache.get("設定画面を保存しました。  ").as_deref(),
                 Some("Saved settings screen.")
             );
         }
@@ -368,6 +331,18 @@ mod tests {
             assert!(reloaded.is_empty());
             assert!(!tmp.exists());
         }
+    }
+
+    #[test]
+    fn does_not_fuzzy_mismatch_different_meaning() {
+        let mut cache = ScriptTranslationCache::open(64, 1024 * 1024, None);
+        cache.put(
+            "HPが100回復しましたか？",
+            "Did HP recover by 100?".to_string(),
+        );
+        // Slight numeric/wording change must miss rather than returning stale semantics
+        assert!(cache.get("HPが500回復しましたか？").is_none());
+        assert!(cache.get("設定画面を保存しました,").is_none());
     }
 
     #[test]

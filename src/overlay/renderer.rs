@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 
@@ -28,10 +29,26 @@ use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 use crate::capture::{BgraFrame, ScreenRect};
 use crate::overlay::InPlaceBox;
 
+const D2DERR_RECREATE_TARGET_CODE: i32 = 0x8899_000C_u32 as i32;
+
+fn dc_render_target_props() -> D2D1_RENDER_TARGET_PROPERTIES {
+    // Lock Direct2D DPI to 96.0 so 1 DIP == 1 physical screen pixel at 125%/150%/200% scaling.
+    D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        ..Default::default()
+    }
+}
+
 pub struct LayeredD2DRenderer {
-    _d2d_factory: ID2D1Factory,
+    d2d_factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
-    dc_target: ID2D1DCRenderTarget,
+    dc_target: RefCell<ID2D1DCRenderTarget>,
 }
 
 impl LayeredD2DRenderer {
@@ -41,24 +58,21 @@ impl LayeredD2DRenderer {
         let dwrite_factory: IDWriteFactory =
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
 
-        // Lock Direct2D DPI to 96.0 so 1 DIP == 1 physical screen pixel at 125%/150%/200% scaling.
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            ..Default::default()
-        };
+        let props = dc_render_target_props();
         let dc_target = unsafe { d2d_factory.CreateDCRenderTarget(&props)? };
 
         Ok(Self {
-            _d2d_factory: d2d_factory,
+            d2d_factory,
             dwrite_factory,
-            dc_target,
+            dc_target: RefCell::new(dc_target),
         })
+    }
+
+    fn recreate_dc_target(&self) {
+        let props = dc_render_target_props();
+        if let Ok(fresh) = unsafe { self.d2d_factory.CreateDCRenderTarget(&props) } {
+            *self.dc_target.borrow_mut() = fresh;
+        }
     }
 
     /// Computes exact HUD height needed to display `text` at `width` without truncation.
@@ -99,11 +113,11 @@ impl LayeredD2DRenderer {
         bg_opacity: f32,
         unlocked: bool,
     ) -> windows::core::Result<()> {
-        let w = rect.width.max(140);
-        let h = rect.height.max(80);
+        let w = rect.width.clamp(140, 4096);
+        let h = rect.height.clamp(80, 4096);
 
-        self.draw_to_layered_window(hwnd, rect.x, rect.y, w, h, || unsafe {
-            self.dc_target.Clear(Some(&D2D1_COLOR_F {
+        self.draw_to_layered_window(hwnd, rect.x, rect.y, w, h, |dc_target| unsafe {
+            dc_target.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
                 b: 0.0,
@@ -116,7 +130,7 @@ impl LayeredD2DRenderer {
                 b: 0.11,
                 a: bg_opacity.clamp(0.25, 0.96),
             };
-            let bg_brush = self.dc_target.CreateSolidColorBrush(&bg_color, None)?;
+            let bg_brush = dc_target.CreateSolidColorBrush(&bg_color, None)?;
             let border_color = if unlocked {
                 D2D1_COLOR_F {
                     r: 0.25,
@@ -132,7 +146,7 @@ impl LayeredD2DRenderer {
                     a: 0.55,
                 }
             };
-            let border_brush = self.dc_target.CreateSolidColorBrush(&border_color, None)?;
+            let border_brush = dc_target.CreateSolidColorBrush(&border_color, None)?;
 
             let rrect = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
@@ -144,8 +158,8 @@ impl LayeredD2DRenderer {
                 radiusX: 10.0,
                 radiusY: 10.0,
             };
-            self.dc_target.FillRoundedRectangle(&rrect, &bg_brush);
-            self.dc_target
+            dc_target.FillRoundedRectangle(&rrect, &bg_brush);
+            dc_target
                 .DrawRoundedRectangle(&rrect, &border_brush, if unlocked { 2.0 } else { 1.0 }, None);
 
             let header_text = if unlocked {
@@ -154,7 +168,7 @@ impl LayeredD2DRenderer {
                 badge.to_string()
             };
             let header_fmt = self.create_format(font_family, 11.0)?;
-            let header_brush = self.dc_target.CreateSolidColorBrush(
+            let header_brush = dc_target.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
                     r: 0.58,
                     g: 0.78,
@@ -165,7 +179,7 @@ impl LayeredD2DRenderer {
             )?;
             let header_layout =
                 self.create_layout(&header_text, &header_fmt, (w as f32 - 20.0).max(40.0), 20.0)?;
-            self.dc_target.DrawTextLayout(
+            dc_target.DrawTextLayout(
                 D2D_POINT_2F { x: 10.0, y: 6.0 },
                 &header_layout,
                 &header_brush,
@@ -173,7 +187,7 @@ impl LayeredD2DRenderer {
             );
 
             let body_fmt = self.create_format(font_family, font_size)?;
-            let body_brush = self.dc_target.CreateSolidColorBrush(
+            let body_brush = dc_target.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
                     r: 0.96,
                     g: 0.97,
@@ -193,7 +207,7 @@ impl LayeredD2DRenderer {
                 (w as f32 - 20.0).max(40.0),
                 (h as f32 - 32.0).max(24.0),
             )?;
-            self.dc_target.DrawTextLayout(
+            dc_target.DrawTextLayout(
                 D2D_POINT_2F { x: 10.0, y: 24.0 },
                 &body_layout,
                 &body_brush,
@@ -213,11 +227,11 @@ impl LayeredD2DRenderer {
         font_family: &str,
         bg_opacity: f32,
     ) -> windows::core::Result<()> {
-        let w = window_rect.width.max(16);
-        let h = window_rect.height.max(16);
+        let w = window_rect.width.clamp(16, 4096);
+        let h = window_rect.height.clamp(16, 4096);
 
-        self.draw_to_layered_window(hwnd, window_rect.x, window_rect.y, w, h, || unsafe {
-            self.dc_target.Clear(Some(&D2D1_COLOR_F {
+        self.draw_to_layered_window(hwnd, window_rect.x, window_rect.y, w, h, |dc_target| unsafe {
+            dc_target.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
                 b: 0.0,
@@ -238,7 +252,7 @@ impl LayeredD2DRenderer {
                         dpiX: 96.0,
                         dpiY: 96.0,
                     };
-                    if let Ok(bitmap) = self.dc_target.CreateBitmap(
+                    if let Ok(bitmap) = dc_target.CreateBitmap(
                         D2D_SIZE_U {
                             width: frame.width,
                             height: frame.height,
@@ -253,7 +267,7 @@ impl LayeredD2DRenderer {
                             right: w as f32,
                             bottom: h as f32,
                         };
-                        self.dc_target.DrawBitmap(
+                        dc_target.DrawBitmap(
                             &bitmap,
                             Some(&dst),
                             1.0,
@@ -268,12 +282,12 @@ impl LayeredD2DRenderer {
             for b in boxes {
                 let pad_x = 2.0f32;
                 let pad_y = 1.0f32;
-                let left = (b.rect.x as f32 - pad_x).max(0.0);
-                let top = (b.rect.y as f32 - pad_y).max(0.0);
+                let left = (b.rect.x as f32 - pad_x).clamp(0.0, (w as f32 - 14.0).max(0.0));
+                let top = (b.rect.y as f32 - pad_y).clamp(0.0, (h as f32 - 12.0).max(0.0));
                 let right = (b.rect.right() as f32 + pad_x).min(w as f32);
                 let bottom = (b.rect.bottom() as f32 + pad_y).min(h as f32);
-                let bw = (right - left).max(14.0);
-                let bh = (bottom - top).max(12.0);
+                let bw = (right - left).max(14.0).min(w as f32 - left);
+                let bh = (bottom - top).max(12.0).min(h as f32 - top);
 
                 let bg_color = D2D1_COLOR_F {
                     r: b.bg_rgb.0 as f32 / 255.0,
@@ -288,8 +302,8 @@ impl LayeredD2DRenderer {
                     a: 1.0,
                 };
 
-                let bg_brush = self.dc_target.CreateSolidColorBrush(&bg_color, None)?;
-                let fg_brush = self.dc_target.CreateSolidColorBrush(&fg_color, None)?;
+                let bg_brush = dc_target.CreateSolidColorBrush(&bg_color, None)?;
+                let fg_brush = dc_target.CreateSolidColorBrush(&fg_color, None)?;
 
                 let rrect = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -301,7 +315,7 @@ impl LayeredD2DRenderer {
                     radiusX: 3.0,
                     radiusY: 3.0,
                 };
-                self.dc_target.FillRoundedRectangle(&rrect, &bg_brush);
+                dc_target.FillRoundedRectangle(&rrect, &bg_brush);
 
                 if let Ok((layout, text_h)) = self.fit_text_layout_exact(
                     &b.text,
@@ -311,7 +325,7 @@ impl LayeredD2DRenderer {
                     (bh - 2.0).max(8.0),
                 ) {
                     let y_offset = ((bh - text_h) * 0.5).max(0.0);
-                    self.dc_target.DrawTextLayout(
+                    dc_target.DrawTextLayout(
                         D2D_POINT_2F {
                             x: left + 2.0,
                             y: top + y_offset,
@@ -327,8 +341,8 @@ impl LayeredD2DRenderer {
         })
     }
 
-    /// Renders at the exact OCR-measured `target_font_px` when it fits the box, and only
-    /// scales down smoothly (up to ~62% of target, min 7.5px) if English overflows.
+    /// Renders at the exact OCR-measured `target_font_px` when it fits the box, and uses an
+    /// analytical area-ratio jump plus <=3 binary refinements when English overflows.
     fn fit_text_layout_exact(
         &self,
         text: &str,
@@ -355,11 +369,43 @@ impl LayeredD2DRenderer {
             return Ok((layout_pref, metrics_pref.height));
         }
 
-        let mut low = (preferred * 0.62).max(7.5);
-        let mut high = preferred;
-        let mut best_size = low;
+        let min_size = (preferred * 0.62).max(7.5);
+        if min_size >= preferred {
+            return Ok((layout_pref, metrics_pref.height));
+        }
 
-        for _ in 0..7 {
+        let overflow_area = (metrics_pref.widthIncludingTrailingWhitespace.max(1.0)
+            * metrics_pref.height.max(1.0))
+        .max(1.0);
+        let box_area = (max_w.max(1.0) * max_h.max(1.0)).max(1.0);
+        let area_scale = (box_area / overflow_area).sqrt().clamp(0.55, 0.96);
+        let est = (preferred * area_scale * 0.94).clamp(min_size, preferred * 0.97);
+
+        let mut low = min_size;
+        let mut high = preferred;
+        let mut best: Option<(IDWriteTextLayout, f32)> = None;
+
+        // Analytical jump check first so most boxes converge in 1-2 extra layouts total.
+        if let (Ok(fmt_est), true) = (self.create_format(font_family, est), est < preferred) {
+            if let Ok(layout_est) = self.create_layout(text, &fmt_est, max_w, max_h) {
+                let mut m_est = DWRITE_TEXT_METRICS::default();
+                if unsafe { layout_est.GetMetrics(&mut m_est).is_ok() } {
+                    if m_est.height <= max_h + 1.0
+                        && m_est.widthIncludingTrailingWhitespace <= max_w + 1.0
+                    {
+                        low = est;
+                        best = Some((layout_est, m_est.height));
+                    } else {
+                        high = est;
+                    }
+                }
+            }
+        }
+
+        for _ in 0..3 {
+            if (high - low) <= 0.35 {
+                break;
+            }
             let mid = (low + high) * 0.5;
             let fmt = self.create_format(font_family, mid)?;
             let layout = self.create_layout(text, &fmt, max_w, max_h)?;
@@ -370,14 +416,18 @@ impl LayeredD2DRenderer {
             if metrics.height <= max_h + 1.0
                 && metrics.widthIncludingTrailingWhitespace <= max_w + 1.0
             {
-                best_size = mid;
                 low = mid;
+                best = Some((layout, metrics.height));
             } else {
                 high = mid;
             }
         }
 
-        let fmt = self.create_format(font_family, best_size)?;
+        if let Some(found) = best {
+            return Ok(found);
+        }
+
+        let fmt = self.create_format(font_family, min_size)?;
         let layout = self.create_layout(text, &fmt, max_w, max_h)?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         unsafe {
@@ -433,9 +483,12 @@ impl LayeredD2DRenderer {
         draw_fn: F,
     ) -> windows::core::Result<()>
     where
-        F: FnOnce() -> windows::core::Result<()>,
+        F: FnOnce(&ID2D1DCRenderTarget) -> windows::core::Result<()>,
     {
-        unsafe {
+        let width = width.clamp(16, 4096);
+        let height = height.clamp(16, 4096);
+
+        let (draw_res, end_res) = unsafe {
             let screen_dc = GetDC(None);
             let mem_dc: HDC = CreateCompatibleDC(screen_dc);
             let bmi = BITMAPINFO {
@@ -452,8 +505,15 @@ impl LayeredD2DRenderer {
             };
 
             let mut bits: *mut c_void = std::ptr::null_mut();
-            let hbm: HBITMAP =
-                CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let hbm_res = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+            let hbm: HBITMAP = match hbm_res {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(None, screen_dc);
+                    return Err(e);
+                }
+            };
             let old = SelectObject(mem_dc, HGDIOBJ(hbm.0));
 
             let bind_rect = RECT {
@@ -462,45 +522,65 @@ impl LayeredD2DRenderer {
                 right: width as i32,
                 bottom: height as i32,
             };
-            self.dc_target.BindDC(mem_dc, &bind_rect)?;
-            self.dc_target.BeginDraw();
-            let draw_res = draw_fn();
-            let end_res = self.dc_target.EndDraw(None, None);
 
-            if draw_res.is_ok() && end_res.is_ok() {
-                let pt_dst = POINT { x, y };
-                let size = SIZE {
-                    cx: width as i32,
-                    cy: height as i32,
-                };
-                let pt_src = POINT { x: 0, y: 0 };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                let _ = UpdateLayeredWindow(
-                    hwnd,
-                    screen_dc,
-                    Some(&pt_dst),
-                    Some(&size),
-                    mem_dc,
-                    Some(&pt_src),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                );
-            }
+            let (draw_res, end_res) = {
+                let target = self.dc_target.borrow();
+                match target.BindDC(mem_dc, &bind_rect) {
+                    Ok(()) => {
+                        target.BeginDraw();
+                        let d_res = draw_fn(&target);
+                        let e_res = target.EndDraw(None, None);
+                        if d_res.is_ok() && e_res.is_ok() {
+                            let pt_dst = POINT { x, y };
+                            let size = SIZE {
+                                cx: width as i32,
+                                cy: height as i32,
+                            };
+                            let pt_src = POINT { x: 0, y: 0 };
+                            let blend = BLENDFUNCTION {
+                                BlendOp: AC_SRC_OVER as u8,
+                                BlendFlags: 0,
+                                SourceConstantAlpha: 255,
+                                AlphaFormat: AC_SRC_ALPHA as u8,
+                            };
+                            let _ = UpdateLayeredWindow(
+                                hwnd,
+                                screen_dc,
+                                Some(&pt_dst),
+                                Some(&size),
+                                mem_dc,
+                                Some(&pt_src),
+                                COLORREF(0),
+                                Some(&blend),
+                                ULW_ALPHA,
+                            );
+                        }
+                        (d_res, e_res)
+                    }
+                    Err(e) => (Ok(()), Err(e)),
+                }
+            };
 
             SelectObject(mem_dc, old);
             let _ = DeleteObject(HGDIOBJ(hbm.0));
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
 
-            draw_res?;
-            end_res?;
-            Ok(())
+            (draw_res, end_res)
+        };
+
+        if let Err(ref e) = end_res {
+            if e.code().0 == D2DERR_RECREATE_TARGET_CODE {
+                self.recreate_dc_target();
+            }
+        } else if let Err(ref e) = draw_res {
+            if e.code().0 == D2DERR_RECREATE_TARGET_CODE {
+                self.recreate_dc_target();
+            }
         }
+
+        draw_res?;
+        end_res?;
+        Ok(())
     }
 }

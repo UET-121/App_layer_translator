@@ -305,6 +305,132 @@ pub fn hamming_distance(a: u64, b: u64) -> u32 {
     (a ^ b).count_ones()
 }
 
+pub const FINGERPRINT_W: usize = 64;
+pub const FINGERPRINT_H: usize = 36;
+pub const FINGERPRINT_LEN: usize = FINGERPRINT_W * FINGERPRINT_H;
+
+/// Fine-grained 64x36 grayscale luma fingerprint for comparing captured frames without
+/// missing localized text updates inside large screens or windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameFingerprint {
+    pub width: u32,
+    pub height: u32,
+    pub luma: Vec<u8>,
+}
+
+impl FrameFingerprint {
+    pub fn from_frame(frame: &BgraFrame) -> Self {
+        let mut luma = vec![0u8; FINGERPRINT_LEN];
+        if frame.width == 0 || frame.height == 0 || frame.data.len() < 4 {
+            return Self {
+                width: frame.width,
+                height: frame.height,
+                luma,
+            };
+        }
+
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        let stride = if w * h > 1_500_000 { 2 } else { 1 };
+
+        for gy in 0..FINGERPRINT_H {
+            let y0 = gy * h / FINGERPRINT_H;
+            let y1 = (((gy + 1) * h) / FINGERPRINT_H).max(y0 + 1).min(h);
+            for gx in 0..FINGERPRINT_W {
+                let x0 = gx * w / FINGERPRINT_W;
+                let x1 = (((gx + 1) * w) / FINGERPRINT_W).max(x0 + 1).min(w);
+
+                let mut sum: u32 = 0;
+                let mut count: u32 = 0;
+                let mut y = y0;
+                while y < y1 {
+                    let row_base = y * w * 4;
+                    let mut x = x0;
+                    while x < x1 {
+                        let idx = row_base + x * 4;
+                        if idx + 2 < frame.data.len() {
+                            let b = frame.data[idx] as u32;
+                            let g = frame.data[idx + 1] as u32;
+                            let r = frame.data[idx + 2] as u32;
+                            sum += (77 * r + 150 * g + 29 * b) >> 8;
+                            count += 1;
+                        }
+                        x += stride;
+                    }
+                    y += stride;
+                }
+                luma[gy * FINGERPRINT_W + gx] = if count > 0 { (sum / count) as u8 } else { 0 };
+            }
+        }
+
+        Self {
+            width: frame.width,
+            height: frame.height,
+            luma,
+        }
+    }
+
+    /// Returns `(global_mad, max_8x8_block_mad, max_cell_diff)` or `None` if dimensions mismatch.
+    pub fn diff_metrics(&self, other: &Self) -> Option<(f32, f32, u8)> {
+        if self.width != other.width
+            || self.height != other.height
+            || self.luma.len() != FINGERPRINT_LEN
+            || other.luma.len() != FINGERPRINT_LEN
+        {
+            return None;
+        }
+
+        let mut total_diff: u32 = 0;
+        let mut max_cell_diff: u8 = 0;
+        for (&a, &b) in self.luma.iter().zip(other.luma.iter()) {
+            let d = a.abs_diff(b);
+            total_diff += d as u32;
+            if d > max_cell_diff {
+                max_cell_diff = d;
+            }
+        }
+        let global_mad = total_diff as f32 / FINGERPRINT_LEN as f32;
+
+        let mut max_block_mad: f32 = 0.0;
+        let mut by = 0usize;
+        while by < FINGERPRINT_H {
+            let y_end = (by + 8).min(FINGERPRINT_H);
+            let mut bx = 0usize;
+            while bx < FINGERPRINT_W {
+                let x_end = (bx + 8).min(FINGERPRINT_W);
+                let mut block_sum: u32 = 0;
+                let mut cells: u32 = 0;
+                for y in by..y_end {
+                    let row = y * FINGERPRINT_W;
+                    for x in bx..x_end {
+                        block_sum += self.luma[row + x].abs_diff(other.luma[row + x]) as u32;
+                        cells += 1;
+                    }
+                }
+                if cells > 0 {
+                    let mad = block_sum as f32 / cells as f32;
+                    if mad > max_block_mad {
+                        max_block_mad = mad;
+                    }
+                }
+                bx += 8;
+            }
+            by += 8;
+        }
+
+        Some((global_mad, max_block_mad, max_cell_diff))
+    }
+
+    pub fn matches(&self, other: &Self) -> Option<f32> {
+        let (global_mad, max_block_mad, max_cell_diff) = self.diff_metrics(other)?;
+        if global_mad < 0.8 && max_block_mad < 1.5 && max_cell_diff < 14 {
+            Some(global_mad)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CachedSnapshot {
     pub target_hwnd: isize,
@@ -316,15 +442,14 @@ pub struct CachedSnapshot {
 }
 
 /// Per-app/per-region visual snapshot cache keyed by `(target_hwnd, region_key)` and matched
-/// via perceptual frame dHash with strict entry-count and byte-size ceilings.
+/// via 64x36 luma `FrameFingerprint` with strict entry-count and byte-size ceilings.
 pub struct SnapshotCache {
-    entries: LruCache<(isize, u64), Vec<(u64, CachedSnapshot)>>,
+    entries: LruCache<(isize, u64), Vec<(FrameFingerprint, CachedSnapshot)>>,
     max_entries: usize,
     max_bytes: usize,
     total_snapshots: usize,
     current_bytes: usize,
     max_per_key: usize,
-    max_hamming: u32,
 }
 
 impl SnapshotCache {
@@ -342,7 +467,6 @@ impl SnapshotCache {
             total_snapshots: 0,
             current_bytes: 0,
             max_per_key: 4,
-            max_hamming: 3,
         }
     }
 
@@ -356,29 +480,39 @@ impl SnapshotCache {
         (self.total_snapshots, self.current_bytes)
     }
 
-    pub fn lookup(&mut self, target_hwnd: isize, region_key: u64, hash: u64) -> Option<CachedSnapshot> {
+    pub fn lookup(
+        &mut self,
+        target_hwnd: isize,
+        region_key: u64,
+        fp: &FrameFingerprint,
+    ) -> Option<CachedSnapshot> {
         let list = self.entries.get(&(target_hwnd, region_key))?;
-        let mut best: Option<(u32, &CachedSnapshot)> = None;
-        for (h, snap) in list.iter().rev() {
-            let dist = hamming_distance(*h, hash);
-            if dist <= self.max_hamming {
+        let mut best: Option<(f32, &CachedSnapshot)> = None;
+        for (stored_fp, snap) in list.iter().rev() {
+            if let Some(score) = stored_fp.matches(fp) {
                 match best {
-                    Some((best_d, _)) if dist >= best_d => {}
-                    _ => best = Some((dist, snap)),
+                    Some((best_score, _)) if score >= best_score => {}
+                    _ => best = Some((score, snap)),
                 }
             }
         }
         best.map(|(_, s)| s.clone())
     }
 
-    pub fn insert(&mut self, target_hwnd: isize, region_key: u64, hash: u64, snap: CachedSnapshot) {
+    pub fn insert(
+        &mut self,
+        target_hwnd: isize,
+        region_key: u64,
+        fp: FrameFingerprint,
+        snap: CachedSnapshot,
+    ) {
         let snap_bytes = snap.snapshot.data.len();
         if snap_bytes > self.max_bytes {
             return;
         }
 
         if let Some(list) = self.entries.get_mut(&(target_hwnd, region_key)) {
-            if let Some(pos) = list.iter().position(|(h, _)| *h == hash) {
+            if let Some(pos) = list.iter().position(|(stored_fp, _)| stored_fp == &fp) {
                 let removed = list.remove(pos);
                 self.total_snapshots = self.total_snapshots.saturating_sub(1);
                 self.current_bytes = self.current_bytes.saturating_sub(removed.1.snapshot.data.len());
@@ -388,9 +522,9 @@ impl SnapshotCache {
                 self.total_snapshots = self.total_snapshots.saturating_sub(1);
                 self.current_bytes = self.current_bytes.saturating_sub(removed.1.snapshot.data.len());
             }
-            list.push((hash, snap));
+            list.push((fp, snap));
         } else if let Some((_, evicted_list)) =
-            self.entries.push((target_hwnd, region_key), vec![(hash, snap)])
+            self.entries.push((target_hwnd, region_key), vec![(fp, snap)])
         {
             for (_, ev) in evicted_list {
                 self.total_snapshots = self.total_snapshots.saturating_sub(1);
@@ -551,33 +685,33 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_cache_matches_visual_hash_per_app() {
-        let mut frame1_data = vec![0u8; 32 * 32 * 4];
-        for y in 0..32 {
-            for x in 0..32 {
-                let v = if x < 16 { 240 } else { 20 };
-                let idx = (y * 32 + x) * 4;
+    fn snapshot_cache_matches_visual_fingerprint_per_app() {
+        let mut frame1_data = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let v = if x < 32 { 240 } else { 20 };
+                let idx = (y * 64 + x) * 4;
                 frame1_data[idx] = v;
                 frame1_data[idx + 1] = v;
                 frame1_data[idx + 2] = v;
                 frame1_data[idx + 3] = 255;
             }
         }
-        let f1 = Arc::new(BgraFrame::new(32, 32, frame1_data));
-        let h1 = compute_frame_hash(&f1);
+        let f1 = Arc::new(BgraFrame::new(64, 64, frame1_data));
+        let fp1 = FrameFingerprint::from_frame(&f1);
 
         let mut cache = SnapshotCache::new(8);
         cache.insert(
             42,
             0,
-            h1,
+            fp1.clone(),
             CachedSnapshot {
                 target_hwnd: 42,
                 window_rect: ScreenRect {
                     x: 0,
                     y: 0,
-                    width: 32,
-                    height: 32,
+                    width: 64,
+                    height: 64,
                 },
                 offset_in_window: (0, 0),
                 boxes: vec![],
@@ -586,9 +720,54 @@ mod tests {
             },
         );
 
-        assert!(cache.lookup(42, 0, h1).is_some());
+        assert!(cache.lookup(42, 0, &fp1).is_some());
         // Different app HWND must not hit
-        assert!(cache.lookup(99, 0, h1).is_none());
+        assert!(cache.lookup(99, 0, &fp1).is_none());
+    }
+
+    #[test]
+    fn snapshot_cache_misses_when_small_text_region_changes() {
+        let mut base = vec![20u8; 640 * 360 * 4];
+        for px in base.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let f1 = Arc::new(BgraFrame::new(640, 360, base.clone()));
+        let fp1 = FrameFingerprint::from_frame(&f1);
+
+        // Simulate changing a small 40x20 text region inside a 640x360 frame
+        let mut changed = base;
+        for y in 40..60 {
+            for x in 80..120 {
+                let idx = (y * 640 + x) * 4;
+                changed[idx] = 245;
+                changed[idx + 1] = 245;
+                changed[idx + 2] = 245;
+            }
+        }
+        let f2 = Arc::new(BgraFrame::new(640, 360, changed));
+        let fp2 = FrameFingerprint::from_frame(&f2);
+
+        let mut cache = SnapshotCache::new(8);
+        cache.insert(
+            7,
+            0,
+            fp1,
+            CachedSnapshot {
+                target_hwnd: 7,
+                window_rect: ScreenRect {
+                    x: 0,
+                    y: 0,
+                    width: 640,
+                    height: 360,
+                },
+                offset_in_window: (0, 0),
+                boxes: vec![],
+                snapshot: f1,
+                badge: "WinRT".to_string(),
+            },
+        );
+
+        assert!(cache.lookup(7, 0, &fp2).is_none());
     }
 
     #[test]
@@ -615,22 +794,25 @@ mod tests {
 
     #[test]
     fn snapshot_cache_evicts_when_exceeding_byte_cap() {
-        let frame_bytes = 32 * 32 * 4; // 4096 bytes each
-        let mut cache = SnapshotCache::with_limits(16, 9000); // fits at most 2 snapshots
+        let frame_bytes = 64 * 36 * 4; // 9216 bytes each
+        let mut cache = SnapshotCache::with_limits(16, 20_000); // fits at most 2 snapshots
+        let mut fps = Vec::new();
 
         for id in 1..=4isize {
-            let f = Arc::new(BgraFrame::new(32, 32, vec![id as u8; frame_bytes]));
+            let f = Arc::new(BgraFrame::new(64, 36, vec![(id * 40) as u8; frame_bytes]));
+            let fp = FrameFingerprint::from_frame(&f);
+            fps.push(fp.clone());
             cache.insert(
                 id,
                 0,
-                id as u64,
+                fp,
                 CachedSnapshot {
                     target_hwnd: id,
                     window_rect: ScreenRect {
                         x: 0,
                         y: 0,
-                        width: 32,
-                        height: 32,
+                        width: 64,
+                        height: 36,
                     },
                     offset_in_window: (0, 0),
                     boxes: vec![],
@@ -642,8 +824,8 @@ mod tests {
 
         let (count, bytes) = cache.stats();
         assert!(count <= 2);
-        assert!(bytes <= 9000);
-        assert!(cache.lookup(1, 0, 1).is_none());
-        assert!(cache.lookup(4, 0, 4).is_some());
+        assert!(bytes <= 20_000);
+        assert!(cache.lookup(1, 0, &fps[0]).is_none());
+        assert!(cache.lookup(4, 0, &fps[3]).is_some());
     }
 }

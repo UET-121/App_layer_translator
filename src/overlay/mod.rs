@@ -30,7 +30,18 @@ pub fn expand_boxes_for_english(boxes: &mut [InPlaceBox], canvas_w: u32, canvas_
     let max_y = canvas_h as i32;
 
     for i in 0..boxes.len() {
-        let r = orig_rects[i];
+        let raw = orig_rects[i];
+        let cx = raw.x.clamp(0, max_x.saturating_sub(4));
+        let cy = raw.y.clamp(0, max_y.saturating_sub(4));
+        let cw = raw.width.min((max_x - cx).max(4) as u32).max(4);
+        let ch = raw.height.min((max_y - cy).max(4) as u32).max(4);
+        let r = ScreenRect {
+            x: cx,
+            y: cy,
+            width: cw,
+            height: ch,
+        };
+
         let font_px = if boxes[i].font_size_px > 0.0 {
             boxes[i].font_size_px.clamp(8.5, 48.0)
         } else {
@@ -43,21 +54,22 @@ pub fn expand_boxes_for_english(boxes: &mut [InPlaceBox], canvas_w: u32, canvas_
         let capacity_w = (r.width as f32) * max_lines;
 
         // If the translated text already fits inside the original OCR box at `font_px`,
-        // keep the exact OCR extraction position & dimensions.
+        // keep the exact OCR extraction position & dimensions (clamped safely inside canvas).
         if est_total_w <= capacity_w && (r.height as f32) >= font_px * 1.05 {
+            boxes[i].rect = r;
             continue;
         }
 
         let needed_w = (est_total_w / max_lines).ceil() as u32;
-        let max_w = (r.width.saturating_mul(2).max(r.width + 48)).min(canvas_w);
-        let target_w = needed_w.clamp(r.width, max_w);
+        let max_w = (r.width.saturating_mul(2).max(r.width + 48)).min((max_x - cx).max(4) as u32);
+        let target_w = needed_w.clamp(r.width, max_w.max(r.width));
 
-        let mut new_right = (r.x + target_w as i32).min(max_x);
+        let mut new_right = (cx + target_w as i32).min(max_x);
         for (j, other) in orig_rects.iter().enumerate() {
             if i == j {
                 continue;
             }
-            let v_overlap = r.bottom().min(other.bottom()) - r.y.max(other.y);
+            let v_overlap = r.bottom().min(other.bottom()) - cy.max(other.y);
             if v_overlap > 2 && other.x >= r.right() {
                 new_right = new_right.min((other.x - 3).max(r.right()));
             }
@@ -65,22 +77,22 @@ pub fn expand_boxes_for_english(boxes: &mut [InPlaceBox], canvas_w: u32, canvas_
 
         let min_h = (font_px * 1.2).ceil().max(16.0) as u32;
         let target_h = r.height.max(min_h);
-        let mut new_bottom = (r.y + target_h as i32).min(max_y);
+        let mut new_bottom = (cy + target_h as i32).min(max_y);
         for (j, other) in orig_rects.iter().enumerate() {
             if i == j {
                 continue;
             }
-            let h_overlap = new_right.min(other.right()) - r.x.max(other.x);
+            let h_overlap = new_right.min(other.right()) - cx.max(other.x);
             if h_overlap > 2 && other.y >= r.bottom() {
                 new_bottom = new_bottom.min((other.y - 2).max(r.bottom()));
             }
         }
 
         boxes[i].rect = ScreenRect {
-            x: r.x.clamp(0, max_x.saturating_sub(8)),
-            y: r.y.clamp(0, max_y.saturating_sub(8)),
-            width: (new_right - r.x).max(r.width as i32) as u32,
-            height: (new_bottom - r.y).max(r.height as i32) as u32,
+            x: cx,
+            y: cy,
+            width: (new_right - cx).clamp(r.width as i32, (max_x - cx).max(4)) as u32,
+            height: (new_bottom - cy).clamp(r.height as i32, (max_y - cy).max(4)) as u32,
         };
     }
 }

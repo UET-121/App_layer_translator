@@ -153,6 +153,19 @@ impl ToolbarWindow {
         apps: &[(isize, String)],
         locked_hwnd: Option<isize>,
     ) {
+        Self::show_app_picker_menu_at(self.btn_app, controller_hwnd, apps, locked_hwnd);
+    }
+
+    pub fn app_button_hwnd(&self) -> HWND {
+        self.btn_app
+    }
+
+    pub fn show_app_picker_menu_at(
+        btn_app: HWND,
+        controller_hwnd: HWND,
+        apps: &[(isize, String)],
+        locked_hwnd: Option<isize>,
+    ) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
@@ -179,7 +192,7 @@ impl ToolbarWindow {
             }
 
             let mut wr = RECT::default();
-            let _ = GetWindowRect(self.btn_app, &mut wr);
+            let _ = GetWindowRect(btn_app, &mut wr);
             let _ = SetForegroundWindow(controller_hwnd);
             let _ = TrackPopupMenu(
                 menu,

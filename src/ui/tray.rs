@@ -54,6 +54,30 @@ impl TrayIcon {
         snap_backdrop: bool,
         region_inplace: bool,
     ) {
+        Self::show_context_menu_for_hwnd(
+            self.hwnd,
+            realtime_running,
+            locked,
+            overlay_visible,
+            toolbar_visible,
+            snap_backdrop,
+            region_inplace,
+        );
+    }
+
+    pub fn controller_hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn show_context_menu_for_hwnd(
+        hwnd: HWND,
+        realtime_running: bool,
+        locked: bool,
+        overlay_visible: bool,
+        toolbar_visible: bool,
+        snap_backdrop: bool,
+        region_inplace: bool,
+    ) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
@@ -115,14 +139,14 @@ impl TrayIcon {
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(hwnd);
             let _ = TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_BOTTOMALIGN,
                 pt.x,
                 pt.y,
                 0,
-                self.hwnd,
+                hwnd,
                 None,
             );
             let _ = DestroyMenu(menu);

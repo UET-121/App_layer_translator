@@ -1,18 +1,17 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tracing::info;
-#[cfg(windows)]
-use tracing::warn;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
 
 #[cfg(windows)]
 use crate::capture::diff::ChangeDecision;
 use crate::capture::diff::ChangeGate;
 #[cfg(windows)]
 use crate::capture::{
-    compute_frame_hash, contrast_text_color, rect_cache_key, sample_border_bg_color, BgraFrame,
-    CachedSnapshot,
+    contrast_text_color, rect_cache_key, sample_border_bg_color, BgraFrame, CachedSnapshot,
+    FrameFingerprint,
 };
 use crate::capture::{ScreenRect, SnapshotCache};
 use crate::config::{AppConfig, OcrEngineKind, TranslatorEngineKind};
@@ -28,6 +27,15 @@ use crate::translate::llm_api::{LlmApiTranslator, LlmProvider};
 use crate::translate::offline::OfflineTranslator;
 use crate::translate::{HybridRouter, Translator};
 use crate::ui::{AppCommand, UiEvent};
+
+#[cfg(windows)]
+const MAX_RENDER_BLOCKS: usize = 120;
+
+fn abort_job(slot: &mut Option<JoinHandle<()>>) {
+    if let Some(handle) = slot.take() {
+        handle.abort();
+    }
+}
 
 pub trait UiWakeup: Send + Sync {
     fn wake(&self);
@@ -52,15 +60,18 @@ pub async fn run_worker(
         initial_cfg.diff_threshold,
         Duration::from_millis(initial_cfg.debounce_ms),
     );
-    let mut deduper = TextDeduper::new(0.92);
-    let mut snapshot_cache = SnapshotCache::with_limits(
+    let deduper = Arc::new(Mutex::new(TextDeduper::new(0.92)));
+    let snapshot_cache = Arc::new(Mutex::new(SnapshotCache::with_limits(
         initial_cfg.snapshot_cache_max_entries,
         (initial_cfg.snapshot_cache_max_mb as usize) * 1024 * 1024,
-    );
+    )));
 
     let mut offline = build_offline_translator(&initial_cfg);
-    let mut router = build_router(&initial_cfg, offline.clone(), &ui_tx, &wakeup);
+    let mut router = Arc::new(build_router(&initial_cfg, offline.clone(), &ui_tx, &wakeup));
     let mut ocr_backend = build_ocr_backend(&initial_cfg, &ui_tx, &wakeup);
+
+    let mut active_region_job: Option<JoinHandle<()>> = None;
+    let mut active_scan_job: Option<JoinHandle<()>> = None;
 
     #[cfg(windows)]
     let mut capturer = crate::capture::bitblt::BitBltCapturer::new();
@@ -76,35 +87,53 @@ pub async fn run_worker(
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else { break; };
                 match cmd {
-                    AppCommand::Shutdown => break,
+                    AppCommand::Shutdown => {
+                        abort_job(&mut active_region_job);
+                        abort_job(&mut active_scan_job);
+                        break;
+                    }
                     AppCommand::SetRegion(rect) => {
+                        abort_job(&mut active_region_job);
                         active_region = Some(rect);
                         gate.reset();
-                        deduper.reset();
+                        if let Ok(mut d) = deduper.lock() {
+                            d.reset();
+                        }
                     }
                     AppCommand::SetTargetWindow(hwnd_opt) => {
+                        abort_job(&mut active_region_job);
                         locked_target_hwnd = hwnd_opt;
                         gate.reset();
-                        deduper.reset();
+                        if let Ok(mut d) = deduper.lock() {
+                            d.reset();
+                        }
                     }
                     AppCommand::SetRealtimeRunning(run) => {
+                        if !run {
+                            abort_job(&mut active_region_job);
+                        }
                         realtime_running = run;
                         if run {
                             gate.reset();
-                            deduper.reset();
+                            if let Ok(mut d) = deduper.lock() {
+                                d.reset();
+                            }
                         }
                         emit(&ui_tx, &wakeup, UiEvent::StatusText(if run { "Running".into() } else { "Paused".into() }));
                     }
                     AppCommand::ReloadConfig(new_cfg) => {
+                        abort_job(&mut active_region_job);
                         let need_new_poll = new_cfg.poll_interval_ms != initial_cfg.poll_interval_ms;
                         gate.update_settings(new_cfg.diff_threshold, Duration::from_millis(new_cfg.debounce_ms));
                         offline = build_offline_translator(&new_cfg);
-                        router = build_router(&new_cfg, offline.clone(), &ui_tx, &wakeup);
+                        router = Arc::new(build_router(&new_cfg, offline.clone(), &ui_tx, &wakeup));
                         ocr_backend = build_ocr_backend(&new_cfg, &ui_tx, &wakeup);
-                        snapshot_cache.update_limits(
-                            new_cfg.snapshot_cache_max_entries,
-                            (new_cfg.snapshot_cache_max_mb as usize) * 1024 * 1024,
-                        );
+                        if let Ok(mut sc) = snapshot_cache.lock() {
+                            sc.update_limits(
+                                new_cfg.snapshot_cache_max_entries,
+                                (new_cfg.snapshot_cache_max_mb as usize) * 1024 * 1024,
+                            );
+                        }
                         if need_new_poll {
                             poll_interval = tokio::time::interval(Duration::from_millis(new_cfg.poll_interval_ms));
                             poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -112,10 +141,16 @@ pub async fn run_worker(
                         initial_cfg = new_cfg;
                     }
                     AppCommand::ClearCache => {
+                        abort_job(&mut active_region_job);
+                        abort_job(&mut active_scan_job);
                         router.clear_cache();
-                        snapshot_cache.clear();
+                        if let Ok(mut sc) = snapshot_cache.lock() {
+                            sc.clear();
+                        }
                         gate.reset();
-                        deduper.reset();
+                        if let Ok(mut d) = deduper.lock() {
+                            d.reset();
+                        }
                         emit(&ui_tx, &wakeup, UiEvent::StatusText("Cache cleared".into()));
                         emit(
                             &ui_tx,
@@ -135,8 +170,15 @@ pub async fn run_worker(
                             emit(&ui_tx, &wakeup, UiEvent::ErrorNotice("No OCR backend initialized".into()));
                             continue;
                         };
+                        abort_job(&mut active_scan_job);
                         let target = explicit_hwnd.or(locked_target_hwnd);
-                        handle_scan_window(target, ocr, &router, &mut snapshot_cache, &ui_tx, &wakeup).await;
+                        let router_c = router.clone();
+                        let sc_c = snapshot_cache.clone();
+                        let tx_c = ui_tx.clone();
+                        let wk_c = wakeup.clone();
+                        active_scan_job = Some(tokio::spawn(async move {
+                            handle_scan_window(target, ocr, router_c, sc_c, tx_c, wk_c).await;
+                        }));
                     }
                 }
             }
@@ -183,19 +225,27 @@ pub async fn run_worker(
 
                     match gate.evaluate(&frame, Instant::now()) {
                         ChangeDecision::InitialFrame | ChangeDecision::ReadyToOcr => {
-                            process_region_frame(
-                                used_hwnd,
-                                used_rect,
-                                offset_in_win,
-                                frame,
-                                _ocr,
-                                &mut deduper,
-                                &router,
-                                &mut snapshot_cache,
-                                &ui_tx,
-                                &wakeup,
-                            )
-                            .await;
+                            abort_job(&mut active_region_job);
+                            let deduper_c = deduper.clone();
+                            let router_c = router.clone();
+                            let sc_c = snapshot_cache.clone();
+                            let tx_c = ui_tx.clone();
+                            let wk_c = wakeup.clone();
+                            active_region_job = Some(tokio::spawn(async move {
+                                process_region_frame(
+                                    used_hwnd,
+                                    used_rect,
+                                    offset_in_win,
+                                    frame,
+                                    _ocr,
+                                    deduper_c,
+                                    router_c,
+                                    sc_c,
+                                    tx_c,
+                                    wk_c,
+                                )
+                                .await;
+                            }));
                         }
                         ChangeDecision::Unchanged | ChangeDecision::Settling => {}
                     }
@@ -218,26 +268,33 @@ async fn process_region_frame(
     offset_in_window: (i32, i32),
     frame: BgraFrame,
     ocr: Arc<dyn OcrBackend>,
-    deduper: &mut TextDeduper,
-    router: &HybridRouter,
-    snapshot_cache: &mut SnapshotCache,
-    ui_tx: &UnboundedSender<UiEvent>,
-    wakeup: &Arc<dyn UiWakeup>,
+    deduper: Arc<Mutex<TextDeduper>>,
+    router: Arc<HybridRouter>,
+    snapshot_cache: Arc<Mutex<SnapshotCache>>,
+    ui_tx: UnboundedSender<UiEvent>,
+    wakeup: Arc<dyn UiWakeup>,
 ) {
-    let frame_hash = compute_frame_hash(&frame);
+    let fp = FrameFingerprint::from_frame(&frame);
     let r_key = rect_cache_key(Some(region_rect));
 
-    if let Some(cached) = snapshot_cache.lookup(target_hwnd, r_key, frame_hash) {
+    let cached_hit = snapshot_cache
+        .lock()
+        .ok()
+        .and_then(|mut sc| sc.lookup(target_hwnd, r_key, &fp));
+
+    if let Some(cached) = cached_hit {
         let joined: String = cached
             .boxes
             .iter()
             .map(|b| b.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let _ = deduper.should_translate(&joined);
+        if let Ok(mut d) = deduper.lock() {
+            let _ = d.should_translate(&joined);
+        }
         emit(
-            ui_tx,
-            wakeup,
+            &ui_tx,
+            &wakeup,
             UiEvent::RegionTranslation {
                 text: joined,
                 snapshot: cached,
@@ -262,9 +319,12 @@ async fn process_region_frame(
         }
     };
 
-    let blocks = group_lines_into_blocks(&lines);
+    let mut blocks = group_lines_into_blocks(&lines);
     if blocks.is_empty() {
         return;
+    }
+    if blocks.len() > MAX_RENDER_BLOCKS {
+        blocks.truncate(MAX_RENDER_BLOCKS);
     }
 
     let joined: String = blocks
@@ -273,7 +333,11 @@ async fn process_region_frame(
         .collect::<Vec<_>>()
         .join("\n");
 
-    if !deduper.should_translate(&joined) {
+    let should_translate = deduper
+        .lock()
+        .map(|mut d| d.should_translate(&joined))
+        .unwrap_or(true);
+    if !should_translate {
         return;
     }
 
@@ -312,11 +376,15 @@ async fn process_region_frame(
                 snapshot: frame_arc,
                 badge: badge.clone(),
             };
-            snapshot_cache.insert(target_hwnd, r_key, frame_hash, snap.clone());
+            if !out.used_fallback {
+                if let Ok(mut sc) = snapshot_cache.lock() {
+                    sc.insert(target_hwnd, r_key, fp, snap.clone());
+                }
+            }
 
             emit(
-                ui_tx,
-                wakeup,
+                &ui_tx,
+                &wakeup,
                 UiEvent::RegionTranslation {
                     text,
                     snapshot: snap,
@@ -326,8 +394,8 @@ async fn process_region_frame(
         }
         Err(e) => {
             emit(
-                ui_tx,
-                wakeup,
+                &ui_tx,
+                &wakeup,
                 UiEvent::ErrorNotice(format!("Translation error: {e}")),
             );
         }
@@ -337,10 +405,10 @@ async fn process_region_frame(
 async fn handle_scan_window(
     explicit_hwnd: Option<isize>,
     ocr: Arc<dyn OcrBackend>,
-    router: &HybridRouter,
-    snapshot_cache: &mut SnapshotCache,
-    ui_tx: &UnboundedSender<UiEvent>,
-    wakeup: &Arc<dyn UiWakeup>,
+    router: Arc<HybridRouter>,
+    snapshot_cache: Arc<Mutex<SnapshotCache>>,
+    ui_tx: UnboundedSender<UiEvent>,
+    wakeup: Arc<dyn UiWakeup>,
 ) {
     #[cfg(windows)]
     {
@@ -351,7 +419,7 @@ async fn handle_scan_window(
         };
         use crate::overlay::inplace_overlay::last_external_hwnd;
 
-        emit(ui_tx, wakeup, UiEvent::StatusText("Scanning...".into()));
+        emit(&ui_tx, &wakeup, UiEvent::StatusText("Scanning...".into()));
 
         let target_hwnd = match explicit_hwnd {
             Some(raw) if raw != 0 => HWND(raw as *mut c_void),
@@ -359,8 +427,8 @@ async fn handle_scan_window(
                 Some(h) => h,
                 None => {
                     emit(
-                        ui_tx,
-                        wakeup,
+                        &ui_tx,
+                        &wakeup,
                         UiEvent::ErrorNotice(
                             "No target app window found. Click the target app or pick it from [App ▾]."
                                 .into(),
@@ -381,21 +449,25 @@ async fn handle_scan_window(
         let (window_rect, frame) = match captured {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
-                emit(ui_tx, wakeup, UiEvent::ErrorNotice(format!("Window capture failed: {e}")));
+                emit(&ui_tx, &wakeup, UiEvent::ErrorNotice(format!("Window capture failed: {e}")));
                 return;
             }
             Err(e) => {
-                emit(ui_tx, wakeup, UiEvent::ErrorNotice(format!("Capture task failed: {e}")));
+                emit(&ui_tx, &wakeup, UiEvent::ErrorNotice(format!("Capture task failed: {e}")));
                 return;
             }
         };
 
-        let frame_hash = compute_frame_hash(&frame);
-        if let Some(mut cached) = snapshot_cache.lookup(target_raw, 0, frame_hash) {
+        let fp = FrameFingerprint::from_frame(&frame);
+        let cached_hit = snapshot_cache
+            .lock()
+            .ok()
+            .and_then(|mut sc| sc.lookup(target_raw, 0, &fp));
+        if let Some(mut cached) = cached_hit {
             cached.window_rect = window_rect;
             emit(
-                ui_tx,
-                wakeup,
+                &ui_tx,
+                &wakeup,
                 UiEvent::InPlaceTranslation {
                     snapshot: cached,
                     badge: "Snapshot Cache".to_string(),
@@ -410,19 +482,22 @@ async fn handle_scan_window(
         let lines = match tokio::task::spawn_blocking(move || ocr.recognize(&frame_for_ocr)).await {
             Ok(Ok(l)) => l,
             Ok(Err(e)) => {
-                emit(ui_tx, wakeup, UiEvent::ErrorNotice(format!("OCR failed: {e}")));
+                emit(&ui_tx, &wakeup, UiEvent::ErrorNotice(format!("OCR failed: {e}")));
                 return;
             }
             Err(e) => {
-                emit(ui_tx, wakeup, UiEvent::ErrorNotice(format!("OCR task panicked: {e}")));
+                emit(&ui_tx, &wakeup, UiEvent::ErrorNotice(format!("OCR task panicked: {e}")));
                 return;
             }
         };
 
-        let blocks = group_lines_into_blocks(&lines);
+        let mut blocks = group_lines_into_blocks(&lines);
         if blocks.is_empty() {
-            emit(ui_tx, wakeup, UiEvent::StatusText("No text found".into()));
+            emit(&ui_tx, &wakeup, UiEvent::StatusText("No text found".into()));
             return;
+        }
+        if blocks.len() > MAX_RENDER_BLOCKS {
+            blocks.truncate(MAX_RENDER_BLOCKS);
         }
 
         let inputs: Vec<String> = blocks.iter().map(|b| b.text.clone()).collect();
@@ -458,11 +533,15 @@ async fn handle_scan_window(
                     snapshot: frame_arc,
                     badge: badge.clone(),
                 };
-                snapshot_cache.insert(target_raw, 0, frame_hash, snap.clone());
+                if !out.used_fallback {
+                    if let Ok(mut sc) = snapshot_cache.lock() {
+                        sc.insert(target_raw, 0, fp, snap.clone());
+                    }
+                }
 
                 emit(
-                    ui_tx,
-                    wakeup,
+                    &ui_tx,
+                    &wakeup,
                     UiEvent::InPlaceTranslation {
                         snapshot: snap,
                         badge,
@@ -470,7 +549,7 @@ async fn handle_scan_window(
                 );
             }
             Err(e) => {
-                emit(ui_tx, wakeup, UiEvent::ErrorNotice(format!("Batch translate failed: {e}")));
+                emit(&ui_tx, &wakeup, UiEvent::ErrorNotice(format!("Batch translate failed: {e}")));
             }
         }
     }
@@ -479,8 +558,8 @@ async fn handle_scan_window(
     {
         let _ = (explicit_hwnd, ocr, router, snapshot_cache);
         emit(
-            ui_tx,
-            wakeup,
+            &ui_tx,
+            &wakeup,
             UiEvent::ErrorNotice("Window scan requires Windows host".into()),
         );
     }
@@ -558,6 +637,29 @@ fn build_offline_translator(cfg: &AppConfig) -> Arc<OfflineTranslator> {
     ))
 }
 
+fn build_default_translator(
+    offline: &Arc<OfflineTranslator>,
+    ui_tx: &UnboundedSender<UiEvent>,
+    wakeup: &Arc<dyn UiWakeup>,
+    prefix_notice: Option<String>,
+) -> Arc<dyn Translator> {
+    if let Some(msg) = prefix_notice {
+        emit(ui_tx, wakeup, UiEvent::ErrorNotice(msg));
+    }
+    match GoogleFreeTranslator::new() {
+        Ok(t) => Arc::new(t),
+        Err(e) => {
+            warn!("GoogleFree HTTP client init failed ({e}); falling back to Offline translator");
+            emit(
+                ui_tx,
+                wakeup,
+                UiEvent::StatusText("HTTP init failed (offline)".into()),
+            );
+            offline.clone()
+        }
+    }
+}
+
 fn build_router(
     cfg: &AppConfig,
     offline: Arc<OfflineTranslator>,
@@ -567,9 +669,7 @@ fn build_router(
     let api_key = cfg.get_api_key().ok().flatten().unwrap_or_default();
 
     let primary: Arc<dyn Translator> = match cfg.translator_engine {
-        TranslatorEngineKind::GoogleFree => {
-            Arc::new(GoogleFreeTranslator::new().expect("reqwest client"))
-        }
+        TranslatorEngineKind::GoogleFree => build_default_translator(&offline, ui_tx, wakeup, None),
         TranslatorEngineKind::Gemini => {
             match LlmApiTranslator::new(
                 LlmProvider::Gemini,
@@ -578,10 +678,12 @@ fn build_router(
                 api_key,
             ) {
                 Ok(t) => Arc::new(t),
-                Err(e) => {
-                    emit(ui_tx, wakeup, UiEvent::ErrorNotice(format!("Gemini config issue ({e}), using GoogleFree")));
-                    Arc::new(GoogleFreeTranslator::new().expect("reqwest client"))
-                }
+                Err(e) => build_default_translator(
+                    &offline,
+                    ui_tx,
+                    wakeup,
+                    Some(format!("Gemini config issue ({e}), using GoogleFree")),
+                ),
             }
         }
         TranslatorEngineKind::OpenAiCompatible => {
@@ -592,10 +694,12 @@ fn build_router(
                 api_key,
             ) {
                 Ok(t) => Arc::new(t),
-                Err(e) => {
-                    emit(ui_tx, wakeup, UiEvent::ErrorNotice(format!("OpenAI config issue ({e}), using GoogleFree")));
-                    Arc::new(GoogleFreeTranslator::new().expect("reqwest client"))
-                }
+                Err(e) => build_default_translator(
+                    &offline,
+                    ui_tx,
+                    wakeup,
+                    Some(format!("OpenAI config issue ({e}), using GoogleFree")),
+                ),
             }
         }
         TranslatorEngineKind::DeepL => {
@@ -606,10 +710,12 @@ fn build_router(
                 api_key,
             ) {
                 Ok(t) => Arc::new(t),
-                Err(e) => {
-                    emit(ui_tx, wakeup, UiEvent::ErrorNotice(format!("DeepL config issue ({e}), using GoogleFree")));
-                    Arc::new(GoogleFreeTranslator::new().expect("reqwest client"))
-                }
+                Err(e) => build_default_translator(
+                    &offline,
+                    ui_tx,
+                    wakeup,
+                    Some(format!("DeepL config issue ({e}), using GoogleFree")),
+                ),
             }
         }
         TranslatorEngineKind::Offline => offline.clone(),

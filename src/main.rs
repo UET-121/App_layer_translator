@@ -1,11 +1,12 @@
 #[cfg(windows)]
 mod win_app {
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::sync::{Arc, Mutex};
 
     use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-    use tracing::info;
+    use tracing::{info, warn};
     use windows::core::w;
     use windows::Win32::Foundation::{
         GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
@@ -18,9 +19,9 @@ mod win_app {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetWindowLongPtrW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-        SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MB_ICONERROR, MB_OK,
-        MSG, WM_COMMAND, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW,
+        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
+        TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WM_COMMAND, WM_HOTKEY, WM_LBUTTONUP,
+        WM_RBUTTONUP, WNDCLASSEXW,
     };
 
     use app_layer_translator::capture::bitblt::{
@@ -233,25 +234,35 @@ mod win_app {
         state.sync_toolbar();
 
         unsafe {
-            SetWindowLongPtrW(controller_hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+            SetWindowLongPtrW(
+                controller_hwnd,
+                GWLP_USERDATA,
+                Box::into_raw(Box::new(RefCell::new(*state))) as isize,
+            );
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
 
-            let ptr = GetWindowLongPtrW(controller_hwnd, GWLP_USERDATA) as *mut ControllerState;
+            let ptr = GetWindowLongPtrW(controller_hwnd, GWLP_USERDATA)
+                as *mut RefCell<ControllerState>;
             SetWindowLongPtrW(controller_hwnd, GWLP_USERDATA, 0);
             if !ptr.is_null() {
-                let state = Box::from_raw(ptr);
-                let _ = state.cmd_tx.send(AppCommand::Shutdown);
-                drop(state);
+                let cell = Box::from_raw(ptr);
+                let _ = cell.borrow().cmd_tx.send(AppCommand::Shutdown);
+                drop(cell);
             }
             let _ = DestroyWindow(controller_hwnd);
         }
     }
 
-    fn handle_command(controller_hwnd: HWND, state: &mut ControllerState, cmd_id: u16) {
+    fn handle_command(controller_hwnd: HWND, cell: &RefCell<ControllerState>, cmd_id: u16) {
+        let Ok(mut state_guard) = cell.try_borrow_mut() else {
+            return;
+        };
+        let state = &mut *state_guard;
+
         if cmd_id == CMD_SELECT_APP_AUTO {
             state.locked_target_hwnd = None;
             let _ = state.cmd_tx.send(AppCommand::SetTargetWindow(None));
@@ -272,12 +283,12 @@ mod win_app {
 
         match cmd_id {
             CMD_PICK_APP => {
-                state.app_picker_list = list_app_windows(own_process_id());
-                state.toolbar.show_app_picker_menu(
-                    controller_hwnd,
-                    &state.app_picker_list,
-                    state.locked_target_hwnd,
-                );
+                let list = list_app_windows(own_process_id());
+                state.app_picker_list = list.clone();
+                let locked_target = state.locked_target_hwnd;
+                let btn_app = state.toolbar.app_button_hwnd();
+                drop(state_guard);
+                ToolbarWindow::show_app_picker_menu_at(btn_app, controller_hwnd, &list, locked_target);
             }
             CMD_TOGGLE_SNAPSHOT_BACKDROP => {
                 let next = !state.inplace.is_snapshot_backdrop();
@@ -294,7 +305,12 @@ mod win_app {
                 }
             }
             CMD_SELECT_REGION => {
+                drop(state_guard);
                 if let Some(region) = pick_screen_region() {
+                    let Ok(mut state_guard) = cell.try_borrow_mut() else {
+                        return;
+                    };
+                    let state = &mut *state_guard;
                     if let Ok(mut cfg) = state.shared_config.lock() {
                         cfg.overlay.region = Some(region);
                         let _ = cfg.save_to(&AppConfig::default_config_path());
@@ -320,7 +336,8 @@ mod win_app {
                     .and_then(|c| c.overlay.region)
                     .is_some();
                 if !has_region && !state.realtime_running {
-                    handle_command(controller_hwnd, state, CMD_SELECT_REGION);
+                    drop(state_guard);
+                    handle_command(controller_hwnd, cell, CMD_SELECT_REGION);
                     return;
                 }
                 state.realtime_running = !state.realtime_running;
@@ -409,11 +426,11 @@ mod win_app {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ControllerState;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<ControllerState>;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let state = &mut *ptr;
+        let cell = &*ptr;
 
         match msg {
             WM_HOTKEY => {
@@ -425,62 +442,106 @@ mod win_app {
                         HotkeyAction::ToggleLock => CMD_TOGGLE_LOCK,
                         HotkeyAction::ToggleVisibility => CMD_TOGGLE_VISIBILITY,
                     };
-                    handle_command(hwnd, state, cmd);
+                    handle_command(hwnd, cell, cmd);
                 }
                 LRESULT(0)
             }
             WM_COMMAND => {
                 let cmd_id = (wparam.0 & 0xFFFF) as u16;
-                handle_command(hwnd, state, cmd_id);
+                handle_command(hwnd, cell, cmd_id);
                 LRESULT(0)
             }
             WM_APP_TRAY_CALLBACK => {
                 let ev = (lparam.0 & 0xFFFF) as u32;
                 if ev == WM_RBUTTONUP {
-                    state.tray.show_context_menu(
-                        state.realtime_running,
-                        state.locked,
-                        state.overlay_visible,
-                        state.toolbar.is_visible(),
-                        state.inplace.is_snapshot_backdrop(),
-                        state.region_inplace,
-                    );
+                    let snapshot = cell.try_borrow_mut().ok().map(|state| {
+                        (
+                            state.tray.controller_hwnd(),
+                            state.realtime_running,
+                            state.locked,
+                            state.overlay_visible,
+                            state.toolbar.is_visible(),
+                            state.inplace.is_snapshot_backdrop(),
+                            state.region_inplace,
+                        )
+                    });
+                    if let Some((
+                        tray_hwnd,
+                        realtime_running,
+                        locked,
+                        overlay_visible,
+                        toolbar_visible,
+                        snap_backdrop,
+                        region_inplace,
+                    )) = snapshot
+                    {
+                        TrayIcon::show_context_menu_for_hwnd(
+                            tray_hwnd,
+                            realtime_running,
+                            locked,
+                            overlay_visible,
+                            toolbar_visible,
+                            snap_backdrop,
+                            region_inplace,
+                        );
+                    }
                 } else if ev == WM_LBUTTONUP {
-                    let next = !state.toolbar.is_visible();
-                    state.toolbar.set_visible(next);
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        let next = !state.toolbar.is_visible();
+                        state.toolbar.set_visible(next);
+                    }
                 }
                 LRESULT(0)
             }
             WM_APP_SETTINGS_SAVED => {
-                if let Ok(cfg) = state.shared_config.lock().map(|g| g.clone()) {
-                    state.hud.update_style(
-                        &state.renderer,
-                        cfg.overlay.font_family.clone(),
-                        cfg.overlay.font_size,
-                        cfg.overlay.bg_opacity,
-                    );
-                    state.inplace.update_style(
-                        &state.renderer,
-                        cfg.overlay.font_family.clone(),
-                        cfg.overlay.bg_opacity,
-                    );
-                    let _ = state.hotkeys.register_all(&cfg.hotkeys);
-                    let _ = state.cmd_tx.send(AppCommand::ReloadConfig(cfg));
+                if let Ok(mut state_guard) = cell.try_borrow_mut() {
+                    let state = &mut *state_guard;
+                    let cfg_opt = state.shared_config.lock().ok().map(|g| g.clone());
+                    if let Some(cfg) = cfg_opt {
+                        state.hud.update_style(
+                            &state.renderer,
+                            cfg.overlay.font_family.clone(),
+                            cfg.overlay.font_size,
+                            cfg.overlay.bg_opacity,
+                        );
+                        state.inplace.update_style(
+                            &state.renderer,
+                            cfg.overlay.font_family.clone(),
+                            cfg.overlay.bg_opacity,
+                        );
+                        let _ = state.hotkeys.register_all(&cfg.hotkeys);
+                        let _ = state.cmd_tx.send(AppCommand::ReloadConfig(cfg));
+                    }
                 }
                 LRESULT(0)
             }
             WM_APP_DOWNLOAD_MODELS => {
-                let _ = state.cmd_tx.send(AppCommand::DownloadOnnxModels);
+                if let Ok(state) = cell.try_borrow_mut() {
+                    let _ = state.cmd_tx.send(AppCommand::DownloadOnnxModels);
+                }
                 LRESULT(0)
             }
             WM_APP_CLEAR_CACHE => {
-                state.inplace.hide();
-                state.inplace_is_full_window = false;
-                let _ = state.cmd_tx.send(AppCommand::ClearCache);
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.inplace.hide();
+                    state.inplace_is_full_window = false;
+                    let _ = state.cmd_tx.send(AppCommand::ClearCache);
+                }
                 LRESULT(0)
             }
             WM_APP_UI_EVENT => {
-                while let Ok(ev) = state.ui_rx.try_recv() {
+                while let Ok(ev) = {
+                    let Ok(mut state) = cell.try_borrow_mut() else {
+                        return LRESULT(0);
+                    };
+                    let recv_res = state.ui_rx.try_recv();
+                    drop(state);
+                    recv_res
+                } {
+                    let Ok(mut state_guard) = cell.try_borrow_mut() else {
+                        break;
+                    };
+                    let state = &mut *state_guard;
                     match ev {
                         UiEvent::RegionTranslation {
                             text,
@@ -520,15 +581,10 @@ mod win_app {
                             }
                         }
                         UiEvent::ErrorNotice(err) => {
-                            let h_err = windows::core::HSTRING::from(err.clone());
-                            state.status_text = "Error".to_string();
+                            warn!("Worker error notice: {err}");
+                            let short: String = err.chars().take(28).collect();
+                            state.status_text = format!("Err: {short}");
                             state.sync_toolbar();
-                            let _ = MessageBoxW(
-                                None,
-                                &h_err,
-                                w!("App Layer Translator"),
-                                MB_OK | MB_ICONERROR,
-                            );
                         }
                     }
                 }
