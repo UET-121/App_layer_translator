@@ -2,7 +2,7 @@ use crate::capture::ScreenRect;
 use crate::ocr::{OcrBlock, OcrLine};
 
 /// Returns true if the character belongs to a script that normally omits spaces between words/lines.
-fn is_cjk_char(ch: char) -> bool {
+pub fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch as u32,
         0x3040..=0x30FF // Hiragana + Katakana
@@ -17,33 +17,56 @@ fn is_cjk_char(ch: char) -> bool {
     )
 }
 
+/// Removes extraneous ASCII spaces inserted by Windows WinRT OCR between adjacent CJK characters,
+/// while preserving spaces around Latin/Vietnamese words.
+pub fn collapse_cjk_spaces(text: &str) -> String {
+    let chars: Vec<char> = text.trim().chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(text.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == ' ' {
+            let prev = out.chars().last();
+            let next = chars[i + 1..].iter().copied().find(|c| *c != ' ');
+            if let (Some(p), Some(n)) = (prev, next) {
+                if is_cjk_char(p) && is_cjk_char(n) {
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn join_text_lines(acc: &mut String, next: &str) {
-    let next_trim = next.trim();
-    if next_trim.is_empty() {
+    let next_clean = collapse_cjk_spaces(next);
+    if next_clean.is_empty() {
         return;
     }
     if acc.is_empty() {
-        acc.push_str(next_trim);
+        acc.push_str(&next_clean);
         return;
     }
 
     let last_char = acc.chars().last();
-    let first_char = next_trim.chars().next();
+    let first_char = next_clean.chars().next();
 
     if let (Some(lc), Some(fc)) = (last_char, first_char) {
         if is_cjk_char(lc) || is_cjk_char(fc) {
-            acc.push_str(next_trim);
+            acc.push_str(&next_clean);
             return;
         }
         if lc == '-' && fc.is_alphabetic() {
             acc.pop();
-            acc.push_str(next_trim);
+            acc.push_str(&next_clean);
             return;
         }
     }
 
     acc.push(' ');
-    acc.push_str(next_trim);
+    acc.push_str(&next_clean);
 }
 
 fn horizontal_overlap(a: &ScreenRect, b: &ScreenRect) -> i32 {
@@ -59,7 +82,8 @@ fn vertical_overlap(a: &ScreenRect, b: &ScreenRect) -> i32 {
 }
 
 /// Groups individual OCR lines into semantic paragraph blocks so translators
-/// preserve end-to-end meaning instead of translating fragmented lines.
+/// preserve end-to-end meaning instead of translating fragmented lines,
+/// while keeping separate UI controls/labels distinct for clean In-Place overlays.
 pub fn group_lines_into_blocks(lines: &[OcrLine]) -> Vec<OcrBlock> {
     let mut sorted: Vec<&OcrLine> = lines
         .iter()
@@ -96,7 +120,7 @@ pub fn group_lines_into_blocks(lines: &[OcrLine]) -> Vec<OcrBlock> {
 
         for (idx, blk) in blocks.iter().enumerate() {
             let height_ratio = lh / blk.avg_height.max(1.0);
-            if !(0.55..=1.85).contains(&height_ratio) {
+            if !(0.65..=1.55).contains(&height_ratio) {
                 continue;
             }
 
@@ -113,23 +137,25 @@ pub fn group_lines_into_blocks(lines: &[OcrLine]) -> Vec<OcrBlock> {
                 } else {
                     0
                 };
-                if h_gap <= (avg_h * 1.8) as i32 && h_gap < best_dist {
+                if h_gap <= (avg_h * 1.4) as i32 && h_gap < best_dist {
                     best_dist = h_gap;
                     target_idx = Some(idx);
                 }
                 continue;
             }
 
-            // Case B: Next wrapped line below an existing paragraph block
+            // Case B: Tightly wrapped paragraph line directly below an existing block
             let v_gap = line.bbox.y - blk.bbox.bottom();
-            if v_gap >= -(min_h / 2) && (v_gap as f32) <= avg_h * 1.4 {
+            if v_gap >= -(min_h / 3) && (v_gap as f32) <= avg_h * 0.85 {
                 let h_overlap = horizontal_overlap(&blk.bbox, &line.bbox);
-                let left_aligned = (line.bbox.x - blk.bbox.x).abs() <= (avg_h * 2.0).max(24.0) as i32;
-                let center_a = blk.bbox.x + blk.bbox.width as i32 / 2;
-                let center_b = line.bbox.x + line.bbox.width as i32 / 2;
-                let center_aligned = (center_a - center_b).abs() <= (avg_h * 2.5).max(32.0) as i32;
+                let min_w = blk.bbox.width.min(line.bbox.width).max(1) as i32;
+                let max_w = blk.bbox.width.max(line.bbox.width).max(1) as f32;
+                let w_ratio = min_w as f32 / max_w;
+                let left_aligned = (line.bbox.x - blk.bbox.x).abs() <= avg_h.max(16.0) as i32;
 
-                if (h_overlap > 0 || left_aligned || center_aligned) && v_gap.abs() < best_dist {
+                if (h_overlap >= (min_w / 4) || (left_aligned && w_ratio >= 0.35))
+                    && v_gap.abs() < best_dist
+                {
                     best_dist = v_gap.abs();
                     target_idx = Some(idx);
                 }
@@ -146,7 +172,7 @@ pub fn group_lines_into_blocks(lines: &[OcrLine]) -> Vec<OcrBlock> {
             blk.count += 1;
         } else {
             blocks.push(AccBlock {
-                text: line.text.trim().to_string(),
+                text: collapse_cjk_spaces(&line.text),
                 bbox: line.bbox,
                 last_line: line.bbox,
                 avg_height: lh,
@@ -247,10 +273,17 @@ mod tests {
     }
 
     #[test]
+    fn collapses_cjk_spaces_while_keeping_latin_spaces() {
+        assert_eq!(collapse_cjk_spaces("設 定 画 面"), "設定画面");
+        assert_eq!(collapse_cjk_spaces("設 定 App Settings 文 字"), "設定 App Settings 文字");
+        assert_eq!(collapse_cjk_spaces("Xin chào thế giới"), "Xin chào thế giới");
+    }
+
+    #[test]
     fn groups_japanese_wrapped_lines_without_spaces() {
         let lines = vec![
-            line("明日の会議は", 100, 100, 180, 24),
-            line("午前十時からです。", 100, 130, 210, 24),
+            line("明 日 の 会 議 は", 100, 100, 180, 24),
+            line("午 前 十 時 か ら で す。", 100, 130, 210, 24),
         ];
         let blocks = group_lines_into_blocks(&lines);
         assert_eq!(blocks.len(), 1);
@@ -272,12 +305,20 @@ mod tests {
     }
 
     #[test]
+    fn keeps_widely_spaced_ui_rows_separate() {
+        let lines = vec![
+            line("File", 10, 10, 40, 16),
+            line("Save Project", 10, 46, 110, 16),
+        ];
+        let blocks = group_lines_into_blocks(&lines);
+        assert_eq!(blocks.len(), 2);
+    }
+
+    #[test]
     fn deduper_ignores_tiny_ocr_jitter() {
         let mut deduper = TextDeduper::new(0.92);
         assert!(deduper.should_translate("この世界は本当に美しいですね！"));
-        // 1-char jitter out of 15 chars -> similarity ~0.933 >= 0.92 -> skip
         assert!(!deduper.should_translate("この世界は本当に美しいですね!"));
-        // Meaningfully different sentence -> translate
         assert!(deduper.should_translate("次のステージへ進みましょう。"));
     }
 }

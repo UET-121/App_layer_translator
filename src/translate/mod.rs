@@ -39,6 +39,24 @@ pub trait Translator: Send + Sync {
     async fn translate_batch(&self, texts: &[String]) -> Result<Vec<String>, TranslateError>;
 }
 
+pub fn has_non_ascii_letters(text: &str) -> bool {
+    text.chars().any(|c| !c.is_ascii() && c.is_alphabetic())
+}
+
+/// Returns false for pure numbers, punctuation, symbols, timestamps, or URLs
+/// so `sl=auto` batching is never polluted by non-translatable UI labels.
+pub fn needs_translation(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return false;
+    }
+    trimmed.chars().any(|c| c.is_alphabetic())
+}
+
 /// Encodes multiple text blocks into a single payload using numbered `⟪i⟫` separators.
 pub fn encode_batch(texts: &[String]) -> String {
     if texts.is_empty() {
@@ -172,8 +190,8 @@ impl HybridRouter {
 
             for (i, text) in texts.iter().enumerate() {
                 let key = text.trim();
-                if key.is_empty() {
-                    results[i] = Some(String::new());
+                if !needs_translation(key) {
+                    results[i] = Some(key.to_string());
                     continue;
                 }
                 if let Some(hit) = cache.get(key) {
@@ -348,5 +366,15 @@ mod tests {
         assert_eq!(out.used_engine, "OfflineFallback");
         assert_eq!(out.translations, vec!["EN(テスト)"]);
         assert_eq!(fallback.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn skips_non_translatable_numbers_and_urls() {
+        assert!(!needs_translation("12,345.67"));
+        assert!(!needs_translation("10:45 / 20:00"));
+        assert!(!needs_translation("https://example.com"));
+        assert!(needs_translation("設定"));
+        assert!(has_non_ascii_letters("Tiếng Việt"));
+        assert!(!has_non_ascii_letters("Hello 123"));
     }
 }

@@ -4,7 +4,9 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::Value;
 
-use crate::translate::{decode_batch, encode_batch, TranslateError, Translator};
+use crate::translate::{
+    decode_batch, encode_batch, has_non_ascii_letters, TranslateError, Translator,
+};
 
 pub struct GoogleFreeTranslator {
     client: Client,
@@ -13,7 +15,7 @@ pub struct GoogleFreeTranslator {
 impl GoogleFreeTranslator {
     pub fn new() -> Result<Self, TranslateError> {
         let client = Client::builder()
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(6))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
             .build()
             .map_err(|e| TranslateError::Network(e.to_string()))?;
@@ -21,14 +23,13 @@ impl GoogleFreeTranslator {
     }
 
     async fn translate_raw(&self, text: &str) -> Result<String, TranslateError> {
-        let encoded = urlencoding::encode(text);
-        let url = format!(
-            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q={encoded}"
-        );
+        let url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t";
 
+        // Use HTTP POST form payload so long CJK/Vietnamese batches never suffer URL length truncation.
         let resp = self
             .client
-            .get(&url)
+            .post(url)
+            .form(&[("q", text)])
             .send()
             .await
             .map_err(|e| TranslateError::Network(e.to_string()))?;
@@ -58,7 +59,18 @@ impl GoogleFreeTranslator {
 
         let payload = encode_batch(chunk);
         let translated = self.translate_raw(&payload).await?;
-        if let Some(decoded) = decode_batch(&translated, chunk.len()) {
+        if let Some(mut decoded) = decode_batch(&translated, chunk.len()) {
+            // If `sl=auto` got confused on a mixed-language batch and left a foreign item untranslated,
+            // retry just that item individually.
+            for (src, dst) in chunk.iter().zip(decoded.iter_mut()) {
+                if is_untranslated_foreign(src, dst) {
+                    if let Ok(single) = self.translate_raw(src).await {
+                        if !single.trim().is_empty() {
+                            *dst = single;
+                        }
+                    }
+                }
+            }
             return Ok(decoded);
         }
 
@@ -68,6 +80,10 @@ impl GoogleFreeTranslator {
         }
         Ok(out)
     }
+}
+
+pub fn is_untranslated_foreign(src: &str, dst: &str) -> bool {
+    has_non_ascii_letters(src) && src.trim().eq_ignore_ascii_case(dst.trim())
 }
 
 pub fn parse_gtx_response(json: &Value) -> Result<String, TranslateError> {
@@ -86,18 +102,28 @@ pub fn parse_gtx_response(json: &Value) -> Result<String, TranslateError> {
     Ok(out)
 }
 
-pub fn chunk_by_char_limit(texts: &[String], max_chars: usize) -> Vec<Vec<String>> {
+fn encoded_weight(text: &str) -> usize {
+    text.chars()
+        .map(|c| if c.is_ascii() { 1 } else { 9 })
+        .sum::<usize>()
+        + 16
+}
+
+pub fn chunk_by_char_limit(texts: &[String], max_weight: usize) -> Vec<Vec<String>> {
+    const MAX_ITEMS_PER_CHUNK: usize = 12;
     let mut chunks = Vec::new();
     let mut current = Vec::new();
-    let mut cur_len = 0usize;
+    let mut cur_weight = 0usize;
 
     for t in texts {
-        let len = t.len() + 12;
-        if !current.is_empty() && cur_len + len > max_chars {
+        let w = encoded_weight(t);
+        if !current.is_empty()
+            && (cur_weight + w > max_weight || current.len() >= MAX_ITEMS_PER_CHUNK)
+        {
             chunks.push(std::mem::take(&mut current));
-            cur_len = 0;
+            cur_weight = 0;
         }
-        cur_len += len;
+        cur_weight += w;
         current.push(t.clone());
     }
     if !current.is_empty() {
@@ -113,7 +139,7 @@ impl Translator for GoogleFreeTranslator {
     }
 
     async fn translate_batch(&self, texts: &[String]) -> Result<Vec<String>, TranslateError> {
-        let chunks = chunk_by_char_limit(texts, 3200);
+        let chunks = chunk_by_char_limit(texts, 1800);
         let mut out = Vec::with_capacity(texts.len());
         for chunk in chunks {
             let mut part = self.translate_chunk(&chunk).await?;
@@ -142,12 +168,23 @@ mod tests {
     }
 
     #[test]
-    fn chunks_respect_char_budget() {
+    fn chunks_respect_encoded_weight_and_item_cap() {
         let items: Vec<String> = (0..5).map(|_| "x".repeat(1000)).collect();
         let chunks = chunk_by_char_limit(&items, 2500);
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].len(), 2);
-        assert_eq!(chunks[1].len(), 2);
-        assert_eq!(chunks[2].len(), 1);
+
+        let cjk: Vec<String> = (0..15).map(|_| "日本語テスト".to_string()).collect();
+        let cjk_chunks = chunk_by_char_limit(&cjk, 1800);
+        assert_eq!(cjk_chunks.len(), 2);
+        assert_eq!(cjk_chunks[0].len(), 12);
+        assert_eq!(cjk_chunks[1].len(), 3);
+    }
+
+    #[test]
+    fn detects_untranslated_foreign_block() {
+        assert!(is_untranslated_foreign("設定画面", "設定画面"));
+        assert!(!is_untranslated_foreign("設定画面", "Settings screen"));
+        assert!(!is_untranslated_foreign("OK", "OK"));
     }
 }

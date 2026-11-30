@@ -4,17 +4,18 @@ use std::mem::size_of;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -24,7 +25,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
-use crate::capture::ScreenRect;
+use crate::capture::{BgraFrame, ScreenRect};
 use crate::overlay::InPlaceBox;
 
 pub struct LayeredD2DRenderer {
@@ -40,12 +41,15 @@ impl LayeredD2DRenderer {
         let dwrite_factory: IDWriteFactory =
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
 
+        // Lock Direct2D DPI to 96.0 so 1 DIP == 1 physical screen pixel at 125%/150%/200% scaling.
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
             },
+            dpiX: 96.0,
+            dpiY: 96.0,
             ..Default::default()
         };
         let dc_target = unsafe { d2d_factory.CreateDCRenderTarget(&props)? };
@@ -55,6 +59,33 @@ impl LayeredD2DRenderer {
             dwrite_factory,
             dc_target,
         })
+    }
+
+    /// Computes exact HUD height needed to display `text` at `width` without truncation.
+    pub fn measure_hud_height(
+        &self,
+        text: &str,
+        font_family: &str,
+        font_size: f32,
+        width: u32,
+        max_height: u32,
+    ) -> u32 {
+        let display_text = if text.trim().is_empty() {
+            "Waiting for text..."
+        } else {
+            text
+        };
+        let max_w = (width as f32 - 20.0).max(60.0);
+        if let Ok(fmt) = self.create_format(font_family, font_size) {
+            if let Ok(layout) = self.create_layout(display_text, &fmt, max_w, max_height as f32) {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                if unsafe { layout.GetMetrics(&mut metrics).is_ok() } {
+                    let needed = (metrics.height.ceil() as u32).saturating_add(38);
+                    return needed.clamp(84, max_height.max(120));
+                }
+            }
+        }
+        120
     }
 
     pub fn render_hud(
@@ -68,8 +99,8 @@ impl LayeredD2DRenderer {
         bg_opacity: f32,
         unlocked: bool,
     ) -> windows::core::Result<()> {
-        let w = rect.width.max(120);
-        let h = rect.height.max(60);
+        let w = rect.width.max(140);
+        let h = rect.height.max(80);
 
         self.draw_to_layered_window(hwnd, rect.x, rect.y, w, h, || unsafe {
             self.dc_target.Clear(Some(&D2D1_COLOR_F {
@@ -117,7 +148,6 @@ impl LayeredD2DRenderer {
             self.dc_target
                 .DrawRoundedRectangle(&rrect, &border_brush, if unlocked { 2.0 } else { 1.0 }, None);
 
-            // Status header line
             let header_text = if unlocked {
                 format!("{badge}  [Unlocked - Drag to Move]")
             } else {
@@ -142,7 +172,6 @@ impl LayeredD2DRenderer {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
 
-            // Body translation text
             let body_fmt = self.create_format(font_family, font_size)?;
             let body_brush = self.dc_target.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
@@ -180,6 +209,7 @@ impl LayeredD2DRenderer {
         hwnd: HWND,
         window_rect: ScreenRect,
         boxes: &[InPlaceBox],
+        snapshot: Option<&BgraFrame>,
         font_family: &str,
         bg_opacity: f32,
     ) -> windows::core::Result<()> {
@@ -194,15 +224,56 @@ impl LayeredD2DRenderer {
                 a: 0.0,
             }));
 
-            let alpha = bg_opacity.max(0.88).clamp(0.5, 0.98);
+            // Optional cached snapshot backdrop so translations stay visually grounded on the app frame.
+            if let Some(frame) = snapshot {
+                if frame.width > 0
+                    && frame.height > 0
+                    && frame.data.len() >= BgraFrame::expected_len(frame.width, frame.height)
+                {
+                    let bmp_props = D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    };
+                    if let Ok(bitmap) = self.dc_target.CreateBitmap(
+                        D2D_SIZE_U {
+                            width: frame.width,
+                            height: frame.height,
+                        },
+                        Some(frame.data.as_ptr().cast::<c_void>()),
+                        frame.width * 4,
+                        &bmp_props,
+                    ) {
+                        let dst = D2D_RECT_F {
+                            left: 0.0,
+                            top: 0.0,
+                            right: w as f32,
+                            bottom: h as f32,
+                        };
+                        self.dc_target.DrawBitmap(
+                            &bitmap,
+                            Some(&dst),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                }
+            }
+
+            let alpha = bg_opacity.max(0.90).clamp(0.5, 0.98);
             for b in boxes {
-                let pad = 2.0f32;
-                let left = (b.rect.x as f32 - pad).max(0.0);
-                let top = (b.rect.y as f32 - pad).max(0.0);
-                let right = (b.rect.right() as f32 + pad).min(w as f32);
-                let bottom = (b.rect.bottom() as f32 + pad).min(h as f32);
+                let pad_x = 4.0f32;
+                let pad_y = 2.0f32;
+                let left = (b.rect.x as f32 - pad_x).max(0.0);
+                let top = (b.rect.y as f32 - pad_y).max(0.0);
+                let right = (b.rect.right() as f32 + pad_x).min(w as f32);
+                let bottom = (b.rect.bottom() as f32 + pad_y).min(h as f32);
                 let bw = (right - left).max(16.0);
-                let bh = (bottom - top).max(12.0);
+                let bh = (bottom - top).max(14.0);
 
                 let bg_color = D2D1_COLOR_F {
                     r: b.bg_rgb.0 as f32 / 255.0,
@@ -232,12 +303,15 @@ impl LayeredD2DRenderer {
                 };
                 self.dc_target.FillRoundedRectangle(&rrect, &bg_brush);
 
-                if let Ok(layout) =
-                    self.fit_text_layout(&b.text, font_family, (bw - 4.0).max(8.0), (bh - 2.0).max(8.0))
-                {
+                if let Ok(layout) = self.fit_text_layout(
+                    &b.text,
+                    font_family,
+                    (bw - 6.0).max(8.0),
+                    (bh - 2.0).max(8.0),
+                ) {
                     self.dc_target.DrawTextLayout(
                         D2D_POINT_2F {
-                            x: left + 2.0,
+                            x: left + 3.0,
                             y: top + 1.0,
                         },
                         &layout,
@@ -259,11 +333,11 @@ impl LayeredD2DRenderer {
         max_w: f32,
         max_h: f32,
     ) -> windows::core::Result<IDWriteTextLayout> {
-        let mut low = 8.5f32;
-        let mut high = max_h.clamp(10.0, 26.0);
+        let mut low = 7.5f32;
+        let mut high = max_h.clamp(9.0, 26.0);
         let mut best_size = low;
 
-        for _ in 0..7 {
+        for _ in 0..8 {
             let mid = (low + high) * 0.5;
             let fmt = self.create_format(font_family, mid)?;
             let layout = self.create_layout(text, &fmt, max_w, max_h)?;
@@ -271,7 +345,8 @@ impl LayeredD2DRenderer {
             unsafe {
                 layout.GetMetrics(&mut metrics)?;
             }
-            if metrics.height <= max_h + 1.0 && metrics.widthIncludingTrailingWhitespace <= max_w + 1.0
+            if metrics.height <= max_h + 1.0
+                && metrics.widthIncludingTrailingWhitespace <= max_w + 1.0
             {
                 best_size = mid;
                 low = mid;
@@ -284,7 +359,11 @@ impl LayeredD2DRenderer {
         self.create_layout(text, &fmt, max_w, max_h)
     }
 
-    fn create_format(&self, font_family: &str, size: f32) -> windows::core::Result<IDWriteTextFormat> {
+    fn create_format(
+        &self,
+        font_family: &str,
+        size: f32,
+    ) -> windows::core::Result<IDWriteTextFormat> {
         let family_h = HSTRING::from(font_family);
         let fmt = unsafe {
             self.dwrite_factory.CreateTextFormat(
@@ -298,7 +377,7 @@ impl LayeredD2DRenderer {
             )?
         };
         unsafe {
-            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
         }
         Ok(fmt)
     }

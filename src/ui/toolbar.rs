@@ -1,20 +1,22 @@
 use std::mem::size_of;
 
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateSolidBrush, GetStockObject, DEFAULT_GUI_FONT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW, PostMessageW,
-    RegisterClassExW, SendMessageW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowTextW,
-    ShowWindow, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, IDC_ARROW,
-    SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_COMMAND, WM_NCHITTEST, WM_SETFONT,
-    WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetWindowLongPtrW, GetWindowRect, LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+    TrackPopupMenu, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, IDC_ARROW,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN,
+    TPM_TOPALIGN, WDA_EXCLUDEFROMCAPTURE, WM_COMMAND, WM_NCHITTEST, WM_SETFONT, WNDCLASSEXW,
+    WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::ui::{
-    CMD_OPEN_SETTINGS, CMD_SCAN_WINDOW, CMD_SELECT_REGION, CMD_TOGGLE_LOCK, CMD_TOGGLE_REALTIME,
+    CMD_OPEN_SETTINGS, CMD_PICK_APP, CMD_SCAN_WINDOW, CMD_SELECT_APP_AUTO, CMD_SELECT_APP_FIRST,
+    CMD_SELECT_REGION, CMD_TOGGLE_LOCK, CMD_TOGGLE_REALTIME, CMD_TOGGLE_SNAPSHOT_BACKDROP,
     CMD_TOGGLE_TOOLBAR,
 };
 
@@ -25,6 +27,8 @@ struct ToolbarState {
 pub struct ToolbarWindow {
     hwnd: HWND,
     btn_play: HWND,
+    btn_app: HWND,
+    btn_snap: HWND,
     btn_lock: HWND,
     status_lbl: HWND,
     visible: bool,
@@ -58,7 +62,7 @@ impl ToolbarWindow {
                 WS_POPUP | WS_VISIBLE,
                 24,
                 24,
-                430,
+                590,
                 38,
                 None,
                 None,
@@ -71,21 +75,23 @@ impl ToolbarWindow {
 
             let font = GetStockObject(DEFAULT_GUI_FONT);
 
-            let btn_play = make_btn(hwnd, hinstance, font, "▶ Start", 6, 6, 66, 26, CMD_TOGGLE_REALTIME)?;
-            let _btn_region = make_btn(hwnd, hinstance, font, "Region", 76, 6, 62, 26, CMD_SELECT_REGION)?;
-            let _btn_scan = make_btn(hwnd, hinstance, font, "Window", 142, 6, 64, 26, CMD_SCAN_WINDOW)?;
-            let btn_lock = make_btn(hwnd, hinstance, font, "Locked", 210, 6, 56, 26, CMD_TOGGLE_LOCK)?;
-            let _btn_cfg = make_btn(hwnd, hinstance, font, "⚙", 270, 6, 30, 26, CMD_OPEN_SETTINGS)?;
-            let _btn_hide = make_btn(hwnd, hinstance, font, "—", 304, 6, 26, 26, CMD_TOGGLE_TOOLBAR)?;
+            let btn_play = make_btn(hwnd, hinstance, font, "▶ Start", 6, 6, 62, 26, CMD_TOGGLE_REALTIME)?;
+            let _btn_region = make_btn(hwnd, hinstance, font, "Region", 72, 6, 56, 26, CMD_SELECT_REGION)?;
+            let _btn_scan = make_btn(hwnd, hinstance, font, "Window", 132, 6, 58, 26, CMD_SCAN_WINDOW)?;
+            let btn_app = make_btn(hwnd, hinstance, font, "App: Auto ▾", 194, 6, 92, 26, CMD_PICK_APP)?;
+            let btn_snap = make_btn(hwnd, hinstance, font, "Snap: Off", 290, 6, 64, 26, CMD_TOGGLE_SNAPSHOT_BACKDROP)?;
+            let btn_lock = make_btn(hwnd, hinstance, font, "Locked", 358, 6, 54, 26, CMD_TOGGLE_LOCK)?;
+            let _btn_cfg = make_btn(hwnd, hinstance, font, "⚙", 416, 6, 28, 26, CMD_OPEN_SETTINGS)?;
+            let _btn_hide = make_btn(hwnd, hinstance, font, "—", 448, 6, 24, 26, CMD_TOGGLE_TOOLBAR)?;
 
             let status_lbl = CreateWindowExW(
                 Default::default(),
                 w!("STATIC"),
                 w!("Idle"),
                 WS_CHILD | WS_VISIBLE,
-                336,
+                478,
                 11,
-                88,
+                106,
                 18,
                 hwnd,
                 None,
@@ -99,6 +105,8 @@ impl ToolbarWindow {
             Ok(Self {
                 hwnd,
                 btn_play,
+                btn_app,
+                btn_snap,
                 btn_lock,
                 status_lbl,
                 visible: true,
@@ -117,14 +125,72 @@ impl ToolbarWindow {
         }
     }
 
-    pub fn update_states(&self, running: bool, locked: bool, status: &str) {
+    pub fn update_states(
+        &self,
+        running: bool,
+        locked: bool,
+        snap_backdrop: bool,
+        app_label: &str,
+        status: &str,
+    ) {
         unsafe {
             let play_txt = if running { w!("⏸ Pause") } else { w!("▶ Start") };
             let lock_txt = if locked { w!("Locked") } else { w!("Move") };
+            let snap_txt = if snap_backdrop { w!("Snap: On") } else { w!("Snap: Off") };
             let _ = SetWindowTextW(self.btn_play, play_txt);
             let _ = SetWindowTextW(self.btn_lock, lock_txt);
+            let _ = SetWindowTextW(self.btn_snap, snap_txt);
+            let app_h = HSTRING::from(app_label);
+            let _ = SetWindowTextW(self.btn_app, &app_h);
             let status_h = HSTRING::from(status);
             let _ = SetWindowTextW(self.status_lbl, &status_h);
+        }
+    }
+
+    pub fn show_app_picker_menu(
+        &self,
+        controller_hwnd: HWND,
+        apps: &[(isize, String)],
+        locked_hwnd: Option<isize>,
+    ) {
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | if locked_hwnd.is_none() { MF_CHECKED } else { MF_UNCHECKED },
+                CMD_SELECT_APP_AUTO as usize,
+                w!("Auto (Active Window)"),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+
+            for (idx, (raw_hwnd, title)) in apps.iter().take(90).enumerate() {
+                let short: String = title.chars().take(48).collect();
+                let label = HSTRING::from(short);
+                let checked = locked_hwnd == Some(*raw_hwnd);
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED },
+                    (CMD_SELECT_APP_FIRST as usize) + idx,
+                    &label,
+                );
+            }
+
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(self.btn_app, &mut wr);
+            let _ = SetForegroundWindow(controller_hwnd);
+            let _ = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_TOPALIGN,
+                wr.left,
+                wr.bottom + 2,
+                0,
+                controller_hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
         }
     }
 }
@@ -158,7 +224,9 @@ unsafe fn make_btn(
         Default::default(),
         w!("BUTTON"),
         &title,
-        WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        WS_CHILD
+            | WS_VISIBLE
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
         x,
         y,
         w,

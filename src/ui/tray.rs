@@ -13,7 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::ui::{
     CMD_EXIT, CMD_OPEN_SETTINGS, CMD_SCAN_WINDOW, CMD_SELECT_REGION, CMD_TOGGLE_LOCK,
-    CMD_TOGGLE_REALTIME, CMD_TOGGLE_TOOLBAR, CMD_TOGGLE_VISIBILITY, WM_APP_TRAY_CALLBACK,
+    CMD_TOGGLE_REALTIME, CMD_TOGGLE_REGION_STYLE, CMD_TOGGLE_SNAPSHOT_BACKDROP,
+    CMD_TOGGLE_TOOLBAR, CMD_TOGGLE_VISIBILITY, WM_APP_TRAY_CALLBACK,
 };
 
 pub struct TrayIcon {
@@ -50,6 +51,8 @@ impl TrayIcon {
         locked: bool,
         overlay_visible: bool,
         toolbar_visible: bool,
+        snap_backdrop: bool,
+        region_inplace: bool,
     ) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
@@ -86,6 +89,18 @@ impl TrayIcon {
                 MF_STRING | if overlay_visible { MF_CHECKED } else { MF_UNCHECKED },
                 CMD_TOGGLE_VISIBILITY as usize,
                 w!("Show Overlays (Ctrl+Alt+H)"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | if snap_backdrop { MF_CHECKED } else { MF_UNCHECKED },
+                CMD_TOGGLE_SNAPSHOT_BACKDROP as usize,
+                w!("Show App Snapshot Backdrop"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | if region_inplace { MF_CHECKED } else { MF_UNCHECKED },
+                CMD_TOGGLE_REGION_STYLE as usize,
+                w!("Region: In-Place Overlay (vs HUD Box)"),
             );
             let _ = AppendMenuW(
                 menu,

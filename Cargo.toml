@@ -31,7 +31,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 toml = "0.8"
 tracing = "0.1"
-urlencoding = "2"
 
 [target.'cfg(not(windows))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
@@ -56,6 +55,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security_Cryptography",
+    "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",

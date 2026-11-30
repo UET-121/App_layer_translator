@@ -117,8 +117,27 @@ impl RegionHudWindow {
     ) {
         self.text = text;
         self.badge = badge;
-        self.rect = self.rect();
+        let cur = self.rect();
+        let needed_h =
+            renderer.measure_hud_height(&self.text, &self.font_family, self.font_size, cur.width, 520);
+        self.rect = ScreenRect {
+            x: cur.x,
+            y: cur.y,
+            width: cur.width,
+            height: needed_h,
+        };
         if self.visible {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    self.rect.x,
+                    self.rect.y,
+                    self.rect.width as i32,
+                    self.rect.height as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             let _ = renderer.render_hud(
                 self.hwnd,
                 self.rect,

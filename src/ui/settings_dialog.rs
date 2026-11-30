@@ -176,7 +176,18 @@ impl SettingsDialog {
             make_button(hwnd, hinstance, font, "Download ONNX", 305, y - 1, 135, 24, ID_BTN_DOWNLOAD_MODELS)?;
 
             y += 28;
-            let lbl_download_status = make_label(hwnd, hinstance, font, "Tip: WinRT OCR needs 0 downloads.", 165, y, 275, 18)?;
+            let installed_langs = crate::ocr::winrt::WinRtOcrBackend::available_languages();
+            let lang_hint = if installed_langs.is_empty() {
+                "WinRT packs: none detected (install Windows OCR language pack)".to_string()
+            } else {
+                let tags: Vec<&str> = installed_langs
+                    .iter()
+                    .take(5)
+                    .map(|(t, _)| t.as_str())
+                    .collect();
+                format!("Installed WinRT: {}", tags.join(", "))
+            };
+            let lbl_download_status = make_label(hwnd, hinstance, font, &lang_hint, 165, y, 275, 18)?;
 
             y += 26;
             make_label(hwnd, hinstance, font, "Poll Interval (ms):", 16, y + 3, 140, 20)?;

@@ -23,6 +23,9 @@ mod win_app {
         MSG, WM_COMMAND, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW,
     };
 
+    use app_layer_translator::capture::bitblt::{
+        get_window_title, list_app_windows, own_process_id,
+    };
     use app_layer_translator::capture::ScreenRect;
     use app_layer_translator::config::AppConfig;
     use app_layer_translator::hotkeys::{HotkeyAction, HotkeyManager};
@@ -34,8 +37,10 @@ mod win_app {
     use app_layer_translator::ui::toolbar::ToolbarWindow;
     use app_layer_translator::ui::tray::TrayIcon;
     use app_layer_translator::ui::{
-        AppCommand, UiEvent, CMD_EXIT, CMD_OPEN_SETTINGS, CMD_SCAN_WINDOW, CMD_SELECT_REGION,
-        CMD_TOGGLE_LOCK, CMD_TOGGLE_REALTIME, CMD_TOGGLE_TOOLBAR, CMD_TOGGLE_VISIBILITY,
+        AppCommand, UiEvent, CMD_EXIT, CMD_OPEN_SETTINGS, CMD_PICK_APP, CMD_SCAN_WINDOW,
+        CMD_SELECT_APP_AUTO, CMD_SELECT_APP_FIRST, CMD_SELECT_APP_LAST, CMD_SELECT_REGION,
+        CMD_TOGGLE_LOCK, CMD_TOGGLE_REALTIME, CMD_TOGGLE_REGION_STYLE,
+        CMD_TOGGLE_SNAPSHOT_BACKDROP, CMD_TOGGLE_TOOLBAR, CMD_TOGGLE_VISIBILITY,
         WM_APP_DOWNLOAD_MODELS, WM_APP_SETTINGS_SAVED, WM_APP_TRAY_CALLBACK, WM_APP_UI_EVENT,
     };
     use app_layer_translator::worker::{run_worker, UiWakeup};
@@ -64,10 +69,42 @@ mod win_app {
         tray: TrayIcon,
         hotkeys: HotkeyManager,
         settings: Option<SettingsDialog>,
+        locked_target_hwnd: Option<isize>,
+        app_picker_list: Vec<(isize, String)>,
         realtime_running: bool,
         locked: bool,
         overlay_visible: bool,
+        region_inplace: bool,
+        inplace_is_full_window: bool,
         status_text: String,
+    }
+
+    impl ControllerState {
+        fn app_button_label(&self) -> String {
+            match self.locked_target_hwnd {
+                None => "App: Auto ▾".to_string(),
+                Some(raw) => {
+                    let title = get_window_title(HWND(raw as *mut c_void));
+                    if title.trim().is_empty() {
+                        "App: Locked ▾".to_string()
+                    } else {
+                        let short: String = title.chars().take(10).collect();
+                        format!("App: {short} ▾")
+                    }
+                }
+            }
+        }
+
+        fn sync_toolbar(&self) {
+            let label = self.app_button_label();
+            self.toolbar.update_states(
+                self.realtime_running,
+                self.locked,
+                self.inplace.is_snapshot_backdrop(),
+                &label,
+                &self.status_text,
+            );
+        }
     }
 
     pub fn run() {
@@ -183,11 +220,16 @@ mod win_app {
             tray,
             hotkeys,
             settings: None,
+            locked_target_hwnd: None,
+            app_picker_list: Vec::new(),
             realtime_running: false,
             locked: cfg.overlay.click_through_locked,
             overlay_visible: true,
+            region_inplace: true,
+            inplace_is_full_window: false,
             status_text: "Idle".to_string(),
         });
+        state.sync_toolbar();
 
         unsafe {
             SetWindowLongPtrW(controller_hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -209,22 +251,64 @@ mod win_app {
     }
 
     fn handle_command(controller_hwnd: HWND, state: &mut ControllerState, cmd_id: u16) {
+        if cmd_id == CMD_SELECT_APP_AUTO {
+            state.locked_target_hwnd = None;
+            let _ = state.cmd_tx.send(AppCommand::SetTargetWindow(None));
+            state.status_text = "Auto App".to_string();
+            state.sync_toolbar();
+            return;
+        }
+        if (CMD_SELECT_APP_FIRST..=CMD_SELECT_APP_LAST).contains(&cmd_id) {
+            let idx = (cmd_id - CMD_SELECT_APP_FIRST) as usize;
+            if let Some((raw_hwnd, _title)) = state.app_picker_list.get(idx).cloned() {
+                state.locked_target_hwnd = Some(raw_hwnd);
+                let _ = state.cmd_tx.send(AppCommand::SetTargetWindow(Some(raw_hwnd)));
+                state.status_text = "Locked App".to_string();
+                state.sync_toolbar();
+            }
+            return;
+        }
+
         match cmd_id {
+            CMD_PICK_APP => {
+                state.app_picker_list = list_app_windows(own_process_id());
+                state.toolbar.show_app_picker_menu(
+                    controller_hwnd,
+                    &state.app_picker_list,
+                    state.locked_target_hwnd,
+                );
+            }
+            CMD_TOGGLE_SNAPSHOT_BACKDROP => {
+                let next = !state.inplace.is_snapshot_backdrop();
+                state.inplace.set_snapshot_backdrop(&state.renderer, next);
+                state.sync_toolbar();
+            }
+            CMD_TOGGLE_REGION_STYLE => {
+                state.region_inplace = !state.region_inplace;
+                if state.region_inplace {
+                    state.hud.set_visible(&state.renderer, false);
+                } else {
+                    state.inplace.hide();
+                    state.hud.set_visible(&state.renderer, state.overlay_visible);
+                }
+            }
             CMD_SELECT_REGION => {
                 if let Some(region) = pick_screen_region() {
                     if let Ok(mut cfg) = state.shared_config.lock() {
                         cfg.overlay.region = Some(region);
                         let _ = cfg.save_to(&AppConfig::default_config_path());
                     }
-                    state.hud.move_near_region(&state.renderer, region);
+                    if !state.region_inplace {
+                        state.hud.move_near_region(&state.renderer, region);
+                    } else {
+                        state.hud.set_visible(&state.renderer, false);
+                    }
                     state.overlay_visible = true;
                     state.realtime_running = true;
                     let _ = state.cmd_tx.send(AppCommand::SetRegion(region));
                     let _ = state.cmd_tx.send(AppCommand::SetRealtimeRunning(true));
                     state.status_text = "Running".to_string();
-                    state
-                        .toolbar
-                        .update_states(state.realtime_running, state.locked, &state.status_text);
+                    state.sync_toolbar();
                 }
             }
             CMD_TOGGLE_REALTIME => {
@@ -239,8 +323,10 @@ mod win_app {
                     return;
                 }
                 state.realtime_running = !state.realtime_running;
-                if state.realtime_running && state.overlay_visible {
+                if state.realtime_running && state.overlay_visible && !state.region_inplace {
                     state.hud.set_visible(&state.renderer, true);
+                } else if !state.realtime_running && state.region_inplace {
+                    state.inplace.hide();
                 }
                 let _ = state
                     .cmd_tx
@@ -250,19 +336,18 @@ mod win_app {
                 } else {
                     "Paused".into()
                 };
-                state
-                    .toolbar
-                    .update_states(state.realtime_running, state.locked, &state.status_text);
+                state.sync_toolbar();
             }
             CMD_SCAN_WINDOW => {
-                if state.inplace.is_active() {
+                if state.inplace.is_active() && state.inplace_is_full_window {
                     state.inplace.hide();
+                    state.inplace_is_full_window = false;
                     state.status_text = if state.realtime_running { "Running" } else { "Idle" }.into();
-                    state
-                        .toolbar
-                        .update_states(state.realtime_running, state.locked, &state.status_text);
+                    state.sync_toolbar();
                 } else {
-                    let _ = state.cmd_tx.send(AppCommand::ScanActiveWindow);
+                    let _ = state
+                        .cmd_tx
+                        .send(AppCommand::ScanWindow(state.locked_target_hwnd));
                 }
             }
             CMD_TOGGLE_LOCK => {
@@ -273,15 +358,17 @@ mod win_app {
                     cfg.overlay.hud_rect = Some(state.hud.rect());
                     let _ = cfg.save_to(&AppConfig::default_config_path());
                 }
-                state
-                    .toolbar
-                    .update_states(state.realtime_running, state.locked, &state.status_text);
+                state.sync_toolbar();
             }
             CMD_TOGGLE_VISIBILITY => {
                 state.overlay_visible = !state.overlay_visible;
-                state.hud.set_visible(&state.renderer, state.overlay_visible);
                 if !state.overlay_visible {
+                    state.hud.set_visible(&state.renderer, false);
                     state.inplace.hide();
+                } else if !state.region_inplace {
+                    state.hud.set_visible(&state.renderer, true);
+                } else {
+                    state.inplace.rerender_cached(&state.renderer);
                 }
             }
             CMD_TOGGLE_TOOLBAR => {
@@ -349,6 +436,8 @@ mod win_app {
                         state.locked,
                         state.overlay_visible,
                         state.toolbar.is_visible(),
+                        state.inplace.is_snapshot_backdrop(),
+                        state.region_inplace,
                     );
                 } else if ev == WM_LBUTTONUP {
                     let next = !state.toolbar.is_visible();
@@ -364,9 +453,11 @@ mod win_app {
                         cfg.overlay.font_size,
                         cfg.overlay.bg_opacity,
                     );
-                    state
-                        .inplace
-                        .update_style(cfg.overlay.font_family.clone(), cfg.overlay.bg_opacity);
+                    state.inplace.update_style(
+                        &state.renderer,
+                        cfg.overlay.font_family.clone(),
+                        cfg.overlay.bg_opacity,
+                    );
                     let _ = state.hotkeys.register_all(&cfg.hotkeys);
                     let _ = state.cmd_tx.send(AppCommand::ReloadConfig(cfg));
                 }
@@ -379,39 +470,37 @@ mod win_app {
             WM_APP_UI_EVENT => {
                 while let Ok(ev) = state.ui_rx.try_recv() {
                     match ev {
-                        UiEvent::RegionTranslation { text, badge } => {
-                            if state.overlay_visible {
-                                state.hud.set_visible(&state.renderer, true);
-                                state.hud.set_text_and_render(&state.renderer, text, badge);
-                            }
-                        }
-                        UiEvent::InPlaceTranslation {
-                            target_hwnd,
-                            window_rect,
-                            boxes,
+                        UiEvent::RegionTranslation {
+                            text,
+                            snapshot,
                             badge,
                         } => {
-                            state.overlay_visible = true;
-                            state.inplace.show_boxes(
-                                &state.renderer,
-                                target_hwnd,
-                                window_rect,
-                                &boxes,
-                            );
+                            if state.overlay_visible {
+                                if state.region_inplace {
+                                    state.hud.set_visible(&state.renderer, false);
+                                    state.inplace_is_full_window = false;
+                                    state.inplace.show_snapshot(&state.renderer, snapshot);
+                                } else {
+                                    state.hud.set_visible(&state.renderer, true);
+                                    state
+                                        .hud
+                                        .set_text_and_render(&state.renderer, text, badge.clone());
+                                }
+                            }
                             state.status_text = badge;
-                            state.toolbar.update_states(
-                                state.realtime_running,
-                                state.locked,
-                                &state.status_text,
-                            );
+                            state.sync_toolbar();
+                        }
+                        UiEvent::InPlaceTranslation { snapshot, badge } => {
+                            state.overlay_visible = true;
+                            state.hud.set_visible(&state.renderer, false);
+                            state.inplace_is_full_window = true;
+                            state.inplace.show_snapshot(&state.renderer, snapshot);
+                            state.status_text = badge;
+                            state.sync_toolbar();
                         }
                         UiEvent::StatusText(s) => {
                             state.status_text = s;
-                            state.toolbar.update_states(
-                                state.realtime_running,
-                                state.locked,
-                                &state.status_text,
-                            );
+                            state.sync_toolbar();
                         }
                         UiEvent::ModelDownloadStatus(s) => {
                             if let Some(dlg) = &state.settings {
@@ -421,11 +510,7 @@ mod win_app {
                         UiEvent::ErrorNotice(err) => {
                             let h_err = windows::core::HSTRING::from(err.clone());
                             state.status_text = "Error".to_string();
-                            state.toolbar.update_states(
-                                state.realtime_running,
-                                state.locked,
-                                &state.status_text,
-                            );
+                            state.sync_toolbar();
                             let _ = MessageBoxW(
                                 None,
                                 &h_err,

@@ -4,12 +4,12 @@ use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
 
-use crate::capture::{BgraFrame, ScreenRect};
+use crate::capture::{scale_bgra_bilinear, BgraFrame, ScreenRect};
 use crate::ocr::{OcrBackend, OcrError, OcrLine};
 
 pub struct WinRtOcrBackend {
-    engine: OcrEngine,
-    label: &'static str,
+    engines: Vec<(String, OcrEngine)>,
+    max_dim: u32,
 }
 
 impl WinRtOcrBackend {
@@ -39,54 +39,62 @@ impl WinRtOcrBackend {
     }
 
     pub fn new(language_tag: &str) -> Result<Self, OcrError> {
+        let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(512);
         let tag = language_tag.trim();
-        let engine = if tag.is_empty() || tag.eq_ignore_ascii_case("auto") {
-            OcrEngine::TryCreateFromUserProfileLanguages().map_err(|e| {
-                OcrError::Win32(format!(
-                    "TryCreateFromUserProfileLanguages failed (ensure a Windows OCR language pack is installed): {e}"
-                ))
-            })?
+        let mut engines: Vec<(String, OcrEngine)> = Vec::new();
+
+        if tag.is_empty() || tag.eq_ignore_ascii_case("auto") {
+            let available = Self::available_languages();
+            // Prioritize non-English OCR language packs first (CJK, Vietnamese, etc.) so
+            // foreign UI text isn't misread as ASCII/English, then include user profile default.
+            let mut ordered: Vec<String> = available
+                .iter()
+                .map(|(t, _)| t.clone())
+                .filter(|t| !t.to_ascii_lowercase().starts_with("en"))
+                .collect();
+            for (t, _) in &available {
+                if t.to_ascii_lowercase().starts_with("en") {
+                    ordered.push(t.clone());
+                }
+            }
+
+            for lang_tag in ordered.into_iter().take(4) {
+                if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(&lang_tag)) {
+                    if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
+                        engines.push((lang_tag, engine));
+                    }
+                }
+            }
+
+            if engines.is_empty() {
+                let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|e| {
+                    OcrError::Win32(format!(
+                        "TryCreateFromUserProfileLanguages failed (ensure a Windows OCR language pack is installed): {e}"
+                    ))
+                })?;
+                engines.push(("profile".to_string(), engine));
+            }
         } else {
             let lang = Language::CreateLanguage(&HSTRING::from(tag))
                 .map_err(|e| OcrError::Win32(format!("Invalid language tag '{tag}': {e}")))?;
-            OcrEngine::TryCreateFromLanguage(&lang).map_err(|e| {
+            let engine = OcrEngine::TryCreateFromLanguage(&lang).map_err(|e| {
                 OcrError::Win32(format!(
                     "Language '{tag}' OCR pack not installed on Windows: {e}"
                 ))
-            })?
-        };
-
-        Ok(Self {
-            engine,
-            label: "WinRT-OCR",
-        })
-    }
-}
-
-impl OcrBackend for WinRtOcrBackend {
-    fn name(&self) -> &'static str {
-        self.label
-    }
-
-    fn recognize(&self, frame: &BgraFrame) -> Result<Vec<OcrLine>, OcrError> {
-        if frame.width == 0 || frame.height == 0 || frame.data.is_empty() {
-            return Ok(Vec::new());
+            })?;
+            engines.push((tag.to_string(), engine));
         }
 
-        let buf = CryptographicBuffer::CreateFromByteArray(&frame.data)
-            .map_err(|e| OcrError::Win32(format!("CreateFromByteArray failed: {e}")))?;
+        Ok(Self { engines, max_dim })
+    }
 
-        let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
-            &buf,
-            BitmapPixelFormat::Bgra8,
-            frame.width as i32,
-            frame.height as i32,
-        )
-        .map_err(|e| OcrError::Win32(format!("SoftwareBitmap::CreateCopyFromBuffer failed: {e}")))?;
-
-        let async_op = self
-            .engine
-            .RecognizeAsync(&bitmap)
+    fn recognize_with_engine(
+        engine: &OcrEngine,
+        bitmap: &SoftwareBitmap,
+        scale_back: f32,
+    ) -> Result<Vec<OcrLine>, OcrError> {
+        let async_op = engine
+            .RecognizeAsync(bitmap)
             .map_err(|e| OcrError::Win32(format!("RecognizeAsync failed: {e}")))?;
         let ocr_result = async_op
             .get()
@@ -112,10 +120,10 @@ impl OcrBackend for WinRtOcrBackend {
                     if let Ok(word) = words.GetAt(j) {
                         if let Ok(r) = word.BoundingRect() {
                             let rect = ScreenRect {
-                                x: r.X.floor().max(0.0) as i32,
-                                y: r.Y.floor().max(0.0) as i32,
-                                width: r.Width.ceil().max(1.0) as u32,
-                                height: r.Height.ceil().max(1.0) as u32,
+                                x: (r.X * scale_back).floor().max(0.0) as i32,
+                                y: (r.Y * scale_back).floor().max(0.0) as i32,
+                                width: (r.Width * scale_back).ceil().max(1.0) as u32,
+                                height: (r.Height * scale_back).ceil().max(1.0) as u32,
                             };
                             bbox = Some(match bbox {
                                 Some(prev) => prev.union(&rect),
@@ -136,5 +144,101 @@ impl OcrBackend for WinRtOcrBackend {
         }
 
         Ok(out)
+    }
+}
+
+fn script_richness_score(text: &str) -> usize {
+    let mut score = 0usize;
+    for ch in text.chars() {
+        if !ch.is_ascii() && ch.is_alphabetic() {
+            score += 4;
+        } else if ch.is_alphanumeric() {
+            score += 1;
+        }
+    }
+    score
+}
+
+fn rect_iou(a: &ScreenRect, b: &ScreenRect) -> f32 {
+    let Some(inter) = a.intersect(b) else {
+        return 0.0;
+    };
+    let inter_area = inter.width as f32 * inter.height as f32;
+    let union_area =
+        (a.width as f32 * a.height as f32) + (b.width as f32 * b.height as f32) - inter_area;
+    if union_area <= 0.0 {
+        0.0
+    } else {
+        inter_area / union_area
+    }
+}
+
+fn merge_multi_engine_lines(existing: &mut Vec<OcrLine>, incoming: Vec<OcrLine>) {
+    for line in incoming {
+        let new_score = script_richness_score(&line.text);
+        if let Some(pos) = existing
+            .iter()
+            .position(|e| rect_iou(&e.bbox, &line.bbox) >= 0.5)
+        {
+            if new_score > script_richness_score(&existing[pos].text) {
+                existing[pos] = line;
+            }
+        } else {
+            existing.push(line);
+        }
+    }
+}
+
+impl OcrBackend for WinRtOcrBackend {
+    fn name(&self) -> &'static str {
+        "WinRT-OCR"
+    }
+
+    fn recognize(&self, frame: &BgraFrame) -> Result<Vec<OcrLine>, OcrError> {
+        if frame.width == 0 || frame.height == 0 || frame.data.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let max_side = frame.width.max(frame.height);
+        // Upscale smaller UI/region captures 2x so WinRT OCR detects small/thin fonts accurately,
+        // and clamp oversized captures below OcrEngine::MaxImageDimension().
+        let (ocr_frame, scale_back) =
+            if frame.width < 1200 && frame.height < 900 && max_side * 2 <= self.max_dim {
+                (
+                    scale_bgra_bilinear(frame, frame.width * 2, frame.height * 2),
+                    0.5f32,
+                )
+            } else if max_side > self.max_dim {
+                let ratio = self.max_dim as f32 / max_side as f32;
+                let nw = ((frame.width as f32 * ratio).floor() as u32).max(16);
+                let nh = ((frame.height as f32 * ratio).floor() as u32).max(16);
+                (scale_bgra_bilinear(frame, nw, nh), 1.0f32 / ratio)
+            } else {
+                (frame.clone(), 1.0f32)
+            };
+
+        let buf = CryptographicBuffer::CreateFromByteArray(&ocr_frame.data)
+            .map_err(|e| OcrError::Win32(format!("CreateFromByteArray failed: {e}")))?;
+
+        let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+            &buf,
+            BitmapPixelFormat::Bgra8,
+            ocr_frame.width as i32,
+            ocr_frame.height as i32,
+        )
+        .map_err(|e| OcrError::Win32(format!("SoftwareBitmap::CreateCopyFromBuffer failed: {e}")))?;
+
+        let mut merged: Vec<OcrLine> = Vec::new();
+        for (_tag, engine) in &self.engines {
+            if let Ok(lines) = Self::recognize_with_engine(engine, &bitmap, scale_back) {
+                if merged.is_empty() {
+                    merged = lines;
+                } else {
+                    merge_multi_engine_lines(&mut merged, lines);
+                }
+            }
+        }
+
+        Ok(merged)
     }
 }

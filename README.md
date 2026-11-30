@@ -4,9 +4,12 @@
 
 ## Tính Năng Chính
 
-- **2 chế độ Overlay**:
-  1. **Region Realtime (`Ctrl+Alt+R` -> `Ctrl+Alt+S`)**: Chọn vùng màn hình, phát hiện thay đổi bằng **Block-SAD + Debounce** (CPU < 1% khi đứng hình), OCR và hiển thị bản dịch tiếng Anh lên khung HUD nổi xuyên chuột.
-  2. **In-Place Full-Window (`Ctrl+Alt+T`)**: Chụp toàn bộ cửa sổ đang active, gom dòng thành đoạn văn, dịch toàn bộ trong **1 batch request**, tự lấy màu nền xung quanh & tự co cỡ chữ DirectWrite để phủ đè trực tiếp lên từng khối chữ gốc, đồng thời bám theo cửa sổ khi kéo di chuyển.
+- **2 chế độ Overlay tập trung vào đúng 1 App**:
+  1. **Region Realtime (`Ctrl+Alt+R` -> `Ctrl+Alt+S`)**: Chọn vùng màn hình, phát hiện thay đổi bằng **Block-SAD + Debounce** (CPU < 1% khi đứng hình), mặc định phủ bản dịch **In-Place** trực tiếp đúng vị trí chữ trong vùng chọn (có thể đổi sang khung HUD tự giãn chiều cao trong menu Tray).
+  2. **In-Place Full-Window (`Ctrl+Alt+T`)**: Chụp riêng biệt cửa sổ mục tiêu (`PrintWindow`), gom dòng thành đoạn văn, mở rộng khung hộp cho tiếng Anh không bị cắt chữ, dịch qua HTTP POST + tự retry dòng ngoại ngữ bị sót, bám cửa sổ và tự ẩn khi chuyển sang app khác.
+- **Khóa App & Visual Snapshot Cache (`[App ▾]` & `[Snap]`)**:
+  - Nút **`App: Auto ▾`** cho phép khóa chặt vào **1 ứng dụng cụ thể** đang mở (hoặc tự theo dõi app đang focus gần nhất, bỏ qua Desktop/Taskbar/Toolbar).
+  - **Visual Snapshot Cache**: Lưu ảnh chụp + bản dịch theo dHash của từng app/vùng; bật **`Snap: On`** để hiển thị lớp ảnh chụp app làm nền ngay dưới các hộp bản dịch giúp đối chiếu trực quan ngay cả khi chuyển trang.
 - **Chống tự quét Overlay (`WDA_EXCLUDEFROMCAPTURE`)**: Ảnh chụp màn hình tự bỏ qua lớp HUD/In-Place Overlay/Toolbar, không bao giờ bị vòng lặp OCR nhấp nháy.
 - **Dual OCR**:
   - **Windows Native WinRT OCR**: 0 MB tải thêm, RAM ~12–25 MB, dùng trực tiếp gói ngôn ngữ OCR của Windows.

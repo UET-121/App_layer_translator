@@ -1,11 +1,17 @@
-pub mod diff;
 #[cfg(windows)]
 pub mod bitblt;
+pub mod diff;
 
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use lru::LruCache;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+use crate::overlay::InPlaceBox;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ScreenRect {
     pub x: i32,
     pub y: i32,
@@ -37,6 +43,27 @@ impl ScreenRect {
 
     pub fn bottom(&self) -> i32 {
         self.y + self.height as i32
+    }
+
+    pub fn contains_point(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    }
+
+    pub fn intersect(&self, other: &Self) -> Option<Self> {
+        let left = self.x.max(other.x);
+        let top = self.y.max(other.y);
+        let right = self.right().min(other.right());
+        let bottom = self.bottom().min(other.bottom());
+        if right > left && bottom > top {
+            Some(Self {
+                x: left,
+                y: top,
+                width: (right - left) as u32,
+                height: (bottom - top) as u32,
+            })
+        } else {
+            None
+        }
     }
 
     pub fn union(&self, other: &Self) -> Self {
@@ -91,12 +118,227 @@ pub enum CaptureError {
     InvalidRegion(ScreenRect),
     #[error("Win32 capture failed: {0}")]
     Win32(String),
-    #[error("No active foreground window")]
+    #[error("No active application window found")]
     NoForegroundWindow,
 }
 
 pub trait ScreenCapturer: Send {
     fn capture_rect(&mut self, rect: ScreenRect) -> Result<BgraFrame, CaptureError>;
+}
+
+/// Resizes a BGRA frame using bilinear interpolation (used for 2x OCR upscaling and MaxImageDimension clamping).
+pub fn scale_bgra_bilinear(frame: &BgraFrame, dst_w: u32, dst_h: u32) -> BgraFrame {
+    if frame.width == 0 || frame.height == 0 || dst_w == 0 || dst_h == 0 {
+        return BgraFrame::new(0, 0, Vec::new());
+    }
+    if frame.width == dst_w && frame.height == dst_h {
+        return frame.clone();
+    }
+
+    let sw = frame.width as usize;
+    let sh = frame.height as usize;
+    if frame.data.len() < sw * sh * 4 {
+        return frame.clone();
+    }
+
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut out = vec![0u8; dw * dh * 4];
+
+    let scale_x = if dw > 1 {
+        (sw - 1) as f32 / (dw - 1) as f32
+    } else {
+        0.0
+    };
+    let scale_y = if dh > 1 {
+        (sh - 1) as f32 / (dh - 1) as f32
+    } else {
+        0.0
+    };
+
+    for dy in 0..dh {
+        let sy_f = dy as f32 * scale_y;
+        let y0 = (sy_f.floor() as usize).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy_f - y0 as f32;
+        let iy = 1.0 - fy;
+
+        for dx in 0..dw {
+            let sx_f = dx as f32 * scale_x;
+            let x0 = (sx_f.floor() as usize).min(sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx_f - x0 as f32;
+            let ix = 1.0 - fx;
+
+            let i00 = (y0 * sw + x0) * 4;
+            let i10 = (y0 * sw + x1) * 4;
+            let i01 = (y1 * sw + x0) * 4;
+            let i11 = (y1 * sw + x1) * 4;
+
+            let w00 = ix * iy;
+            let w10 = fx * iy;
+            let w01 = ix * fy;
+            let w11 = fx * fy;
+
+            let dst_idx = (dy * dw + dx) * 4;
+            for c in 0..4 {
+                let val = frame.data[i00 + c] as f32 * w00
+                    + frame.data[i10 + c] as f32 * w10
+                    + frame.data[i01 + c] as f32 * w01
+                    + frame.data[i11 + c] as f32 * w11;
+                out[dst_idx + c] = val.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    BgraFrame::new(dst_w, dst_h, out)
+}
+
+/// Crops a sub-rectangle from a `BgraFrame`. Coordinates are relative to `frame`.
+pub fn crop_bgra(frame: &BgraFrame, rect: ScreenRect) -> Option<BgraFrame> {
+    let x0 = rect.x.max(0) as u32;
+    let y0 = rect.y.max(0) as u32;
+    let x1 = (rect.right().max(0) as u32).min(frame.width);
+    let y1 = (rect.bottom().max(0) as u32).min(frame.height);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if frame.data.len() < BgraFrame::expected_len(frame.width, frame.height) {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(BgraFrame::expected_len(w, h));
+    let stride = frame.width as usize * 4;
+    let row_bytes = w as usize * 4;
+    for y in y0..y1 {
+        let start = y as usize * stride + x0 as usize * 4;
+        out.extend_from_slice(&frame.data[start..start + row_bytes]);
+    }
+    Some(BgraFrame::new(w, h, out))
+}
+
+/// Computes a 64-bit perceptual difference hash (dHash) over a 9x8 downsampled luma grid.
+pub fn compute_frame_hash(frame: &BgraFrame) -> u64 {
+    if frame.width == 0 || frame.height == 0 {
+        return 0;
+    }
+    let fw = frame.width as usize;
+    let fh = frame.height as usize;
+    if frame.data.len() < fw * fh * 4 {
+        return 0;
+    }
+
+    let gw = 9usize;
+    let gh = 8usize;
+    let mut luma = [0u8; 9 * 8];
+    for gy in 0..gh {
+        let sy = (gy * fh) / gh;
+        let row_off = sy * fw * 4;
+        for gx in 0..gw {
+            let sx = (gx * fw) / gw;
+            let idx = row_off + sx * 4;
+            let b = frame.data[idx] as u32;
+            let g = frame.data[idx + 1] as u32;
+            let r = frame.data[idx + 2] as u32;
+            luma[gy * gw + gx] = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
+        }
+    }
+
+    let mut hash = 0u64;
+    let mut bit = 0u32;
+    for gy in 0..gh {
+        for gx in 0..8 {
+            let left = luma[gy * gw + gx];
+            let right = luma[gy * gw + gx + 1];
+            if left > right {
+                hash |= 1u64 << bit;
+            }
+            bit += 1;
+        }
+    }
+    hash
+}
+
+pub fn hamming_distance(a: u64, b: u64) -> u32 {
+    (a ^ b).count_ones()
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedSnapshot {
+    pub target_hwnd: isize,
+    pub window_rect: ScreenRect,
+    pub offset_in_window: (i32, i32),
+    pub boxes: Vec<InPlaceBox>,
+    pub snapshot: Arc<BgraFrame>,
+    pub badge: String,
+}
+
+/// Per-app/per-region visual snapshot cache keyed by `(target_hwnd, region_key)` and matched
+/// via perceptual frame dHash so returning to a previously seen app screen replays the exact
+/// snapshot + translated boxes with 0 OCR and 0 network calls.
+pub struct SnapshotCache {
+    entries: LruCache<(isize, u64), Vec<(u64, CachedSnapshot)>>,
+    max_per_key: usize,
+    max_hamming: u32,
+}
+
+impl SnapshotCache {
+    pub fn new(capacity: usize) -> Self {
+        let cap = NonZeroUsize::new(capacity.max(4)).unwrap();
+        Self {
+            entries: LruCache::new(cap),
+            max_per_key: 4,
+            max_hamming: 3,
+        }
+    }
+
+    pub fn lookup(&mut self, target_hwnd: isize, region_key: u64, hash: u64) -> Option<CachedSnapshot> {
+        let list = self.entries.get(&(target_hwnd, region_key))?;
+        let mut best: Option<(u32, &CachedSnapshot)> = None;
+        for (h, snap) in list.iter().rev() {
+            let dist = hamming_distance(*h, hash);
+            if dist <= self.max_hamming {
+                match best {
+                    Some((best_d, _)) if dist >= best_d => {}
+                    _ => best = Some((dist, snap)),
+                }
+            }
+        }
+        best.map(|(_, s)| s.clone())
+    }
+
+    pub fn insert(&mut self, target_hwnd: isize, region_key: u64, hash: u64, snap: CachedSnapshot) {
+        if let Some(list) = self.entries.get_mut(&(target_hwnd, region_key)) {
+            if let Some(pos) = list.iter().position(|(h, _)| *h == hash) {
+                list.remove(pos);
+            }
+            if list.len() >= self.max_per_key {
+                list.remove(0);
+            }
+            list.push((hash, snap));
+        } else {
+            self.entries.put((target_hwnd, region_key), vec![(hash, snap)]);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+pub fn rect_cache_key(rect: Option<ScreenRect>) -> u64 {
+    match rect {
+        None => 0,
+        Some(r) => {
+            let a = ((r.x as i64 as u64) & 0xFFFF) << 48;
+            let b = ((r.y as i64 as u64) & 0xFFFF) << 32;
+            let c = ((r.width as u64) & 0xFFFF) << 16;
+            let d = (r.height as u64) & 0xFFFF;
+            a | b | c | d
+        }
+    }
 }
 
 /// Samples pixels just outside the given bounding box (falling back to border pixels)
@@ -168,14 +410,12 @@ mod tests {
     #[test]
     fn sample_border_picks_surrounding_background() {
         let mut data = vec![0u8; 40 * 40 * 4];
-        // Fill background with RGB(30, 60, 90) -> BGRA(90, 60, 30, 255)
         for chunk in data.chunks_exact_mut(4) {
             chunk[0] = 90;
             chunk[1] = 60;
             chunk[2] = 30;
             chunk[3] = 255;
         }
-        // Paint inner text box bright white
         for y in 12..25 {
             for x in 10..30 {
                 let idx = (y * 40 + x) * 4;
@@ -197,5 +437,62 @@ mod tests {
         assert_eq!(bg, (30, 60, 90));
         assert_eq!(contrast_text_color(bg.0, bg.1, bg.2), (246, 248, 250));
         assert_eq!(contrast_text_color(240, 240, 240), (18, 18, 22));
+    }
+
+    #[test]
+    fn bilinear_upscale_preserves_dimensions_and_colors() {
+        let mut data = Vec::new();
+        for y in 0..10u8 {
+            for x in 0..10u8 {
+                data.extend_from_slice(&[x * 20, y * 20, 100, 255]);
+            }
+        }
+        let frame = BgraFrame::new(10, 10, data);
+        let up = scale_bgra_bilinear(&frame, 20, 20);
+        assert_eq!(up.width, 20);
+        assert_eq!(up.height, 20);
+        assert_eq!(up.pixel_rgb(0, 0), Some((100, 0, 0)));
+        assert_eq!(up.pixel_rgb(19, 19), Some((100, 180, 180)));
+    }
+
+    #[test]
+    fn snapshot_cache_matches_visual_hash_per_app() {
+        let mut frame1_data = vec![0u8; 32 * 32 * 4];
+        for y in 0..32 {
+            for x in 0..32 {
+                let v = if x < 16 { 240 } else { 20 };
+                let idx = (y * 32 + x) * 4;
+                frame1_data[idx] = v;
+                frame1_data[idx + 1] = v;
+                frame1_data[idx + 2] = v;
+                frame1_data[idx + 3] = 255;
+            }
+        }
+        let f1 = Arc::new(BgraFrame::new(32, 32, frame1_data));
+        let h1 = compute_frame_hash(&f1);
+
+        let mut cache = SnapshotCache::new(8);
+        cache.insert(
+            42,
+            0,
+            h1,
+            CachedSnapshot {
+                target_hwnd: 42,
+                window_rect: ScreenRect {
+                    x: 0,
+                    y: 0,
+                    width: 32,
+                    height: 32,
+                },
+                offset_in_window: (0, 0),
+                boxes: vec![],
+                snapshot: f1.clone(),
+                badge: "WinRT".to_string(),
+            },
+        );
+
+        assert!(cache.lookup(42, 0, h1).is_some());
+        // Different app HWND must not hit
+        assert!(cache.lookup(99, 0, h1).is_none());
     }
 }

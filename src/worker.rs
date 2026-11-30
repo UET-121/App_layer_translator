@@ -2,20 +2,27 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tracing::{info, warn};
+use tracing::info;
+#[cfg(windows)]
+use tracing::warn;
 
 #[cfg(windows)]
 use crate::capture::diff::ChangeDecision;
 use crate::capture::diff::ChangeGate;
 #[cfg(windows)]
-use crate::capture::{contrast_text_color, sample_border_bg_color};
-use crate::capture::{BgraFrame, ScreenRect};
+use crate::capture::{
+    compute_frame_hash, contrast_text_color, rect_cache_key, sample_border_bg_color, BgraFrame,
+    CachedSnapshot,
+};
+use crate::capture::{ScreenRect, SnapshotCache};
 use crate::config::{AppConfig, OcrEngineKind, TranslatorEngineKind};
-use crate::ocr::layout::{group_lines_into_blocks, TextDeduper};
+#[cfg(windows)]
+use crate::ocr::layout::group_lines_into_blocks;
+use crate::ocr::layout::TextDeduper;
 use crate::ocr::onnx_ppocr::{default_ppocr_specs, download_model_with_sha256, OnnxPpOcrBackend};
 use crate::ocr::OcrBackend;
 #[cfg(windows)]
-use crate::overlay::InPlaceBox;
+use crate::overlay::{expand_boxes_for_english, InPlaceBox};
 use crate::translate::google_free::GoogleFreeTranslator;
 use crate::translate::llm_api::{LlmApiTranslator, LlmProvider};
 use crate::translate::offline::OfflineTranslator;
@@ -38,6 +45,7 @@ pub async fn run_worker(
     wakeup: Arc<dyn UiWakeup>,
 ) {
     let mut active_region: Option<ScreenRect> = initial_cfg.overlay.region;
+    let mut locked_target_hwnd: Option<isize> = None;
     let mut realtime_running = false;
 
     let mut gate = ChangeGate::new(
@@ -45,6 +53,7 @@ pub async fn run_worker(
         Duration::from_millis(initial_cfg.debounce_ms),
     );
     let mut deduper = TextDeduper::new(0.92);
+    let mut snapshot_cache = SnapshotCache::new(24);
 
     let mut offline = build_offline_translator(&initial_cfg);
     let mut router = build_router(&initial_cfg, offline.clone(), &ui_tx, &wakeup);
@@ -70,6 +79,11 @@ pub async fn run_worker(
                         gate.reset();
                         deduper.reset();
                     }
+                    AppCommand::SetTargetWindow(hwnd_opt) => {
+                        locked_target_hwnd = hwnd_opt;
+                        gate.reset();
+                        deduper.reset();
+                    }
                     AppCommand::SetRealtimeRunning(run) => {
                         realtime_running = run;
                         if run {
@@ -84,6 +98,7 @@ pub async fn run_worker(
                         offline = build_offline_translator(&new_cfg);
                         router = build_router(&new_cfg, offline.clone(), &ui_tx, &wakeup);
                         ocr_backend = build_ocr_backend(&new_cfg, &ui_tx, &wakeup);
+                        snapshot_cache.clear();
                         if need_new_poll {
                             poll_interval = tokio::time::interval(Duration::from_millis(new_cfg.poll_interval_ms));
                             poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -97,12 +112,13 @@ pub async fn run_worker(
                             download_models_task(tx, wk).await;
                         });
                     }
-                    AppCommand::ScanActiveWindow => {
+                    AppCommand::ScanWindow(explicit_hwnd) => {
                         let Some(ocr) = ocr_backend.clone() else {
                             emit(&ui_tx, &wakeup, UiEvent::ErrorNotice("No OCR backend initialized".into()));
                             continue;
                         };
-                        handle_scan_window(ocr, &router, &ui_tx, &wakeup).await;
+                        let target = explicit_hwnd.or(locked_target_hwnd);
+                        handle_scan_window(target, ocr, &router, &mut snapshot_cache, &ui_tx, &wakeup).await;
                     }
                 }
             }
@@ -119,17 +135,49 @@ pub async fn run_worker(
 
                 #[cfg(windows)]
                 {
+                    use std::ffi::c_void;
+                    use windows::Win32::Foundation::HWND;
                     use crate::capture::ScreenCapturer;
-                    let frame = match capturer.capture_rect(_region) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            warn!("Capture error: {e}");
-                            continue;
+                    use crate::overlay::inplace_overlay::last_external_hwnd;
+
+                    let preferred_hwnd = locked_target_hwnd.unwrap_or_else(last_external_hwnd);
+                    let (used_hwnd, used_rect, offset_in_win, frame) = if preferred_hwnd != 0 {
+                        match capturer.capture_window_subrect(HWND(preferred_hwnd as *mut c_void), _region) {
+                            Ok((clipped, offset, f)) => (preferred_hwnd, clipped, offset, f),
+                            Err(_) if locked_target_hwnd.is_some() => continue,
+                            Err(_) => match capturer.capture_rect(_region) {
+                                Ok(f) => (0, _region, (0, 0), f),
+                                Err(e) => {
+                                    warn!("Capture error: {e}");
+                                    continue;
+                                }
+                            },
+                        }
+                    } else {
+                        match capturer.capture_rect(_region) {
+                            Ok(f) => (0, _region, (0, 0), f),
+                            Err(e) => {
+                                warn!("Capture error: {e}");
+                                continue;
+                            }
                         }
                     };
+
                     match gate.evaluate(&frame, Instant::now()) {
                         ChangeDecision::InitialFrame | ChangeDecision::ReadyToOcr => {
-                            process_region_frame(frame, _ocr, &mut deduper, &router, &ui_tx, &wakeup).await;
+                            process_region_frame(
+                                used_hwnd,
+                                used_rect,
+                                offset_in_win,
+                                frame,
+                                _ocr,
+                                &mut deduper,
+                                &router,
+                                &mut snapshot_cache,
+                                &ui_tx,
+                                &wakeup,
+                            )
+                            .await;
                         }
                         ChangeDecision::Unchanged | ChangeDecision::Settling => {}
                     }
@@ -144,17 +192,47 @@ pub async fn run_worker(
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 async fn process_region_frame(
+    target_hwnd: isize,
+    region_rect: ScreenRect,
+    offset_in_window: (i32, i32),
     frame: BgraFrame,
     ocr: Arc<dyn OcrBackend>,
     deduper: &mut TextDeduper,
     router: &HybridRouter,
+    snapshot_cache: &mut SnapshotCache,
     ui_tx: &UnboundedSender<UiEvent>,
     wakeup: &Arc<dyn UiWakeup>,
 ) {
+    let frame_hash = compute_frame_hash(&frame);
+    let r_key = rect_cache_key(Some(region_rect));
+
+    if let Some(cached) = snapshot_cache.lookup(target_hwnd, r_key, frame_hash) {
+        let joined: String = cached
+            .boxes
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = deduper.should_translate(&joined);
+        emit(
+            ui_tx,
+            wakeup,
+            UiEvent::RegionTranslation {
+                text: joined,
+                snapshot: cached,
+                badge: "Snapshot Cache".to_string(),
+            },
+        );
+        return;
+    }
+
     let ocr_name = ocr.name();
-    let lines = match tokio::task::spawn_blocking(move || ocr.recognize(&frame)).await {
+    let frame_arc = Arc::new(frame);
+    let frame_for_ocr = (*frame_arc).clone();
+    let lines = match tokio::task::spawn_blocking(move || ocr.recognize(&frame_for_ocr)).await {
         Ok(Ok(l)) => l,
         Ok(Err(e)) => {
             warn!("OCR error: {e}");
@@ -184,42 +262,104 @@ async fn process_region_frame(
     let inputs: Vec<String> = blocks.iter().map(|b| b.text.clone()).collect();
     match router.translate_blocks(&inputs).await {
         Ok(out) => {
+            let mut boxes: Vec<InPlaceBox> = blocks
+                .iter()
+                .zip(out.translations.iter())
+                .map(|(blk, tr)| {
+                    let bg_rgb = sample_border_bg_color(&frame_arc, blk.bbox);
+                    let fg_rgb = contrast_text_color(bg_rgb.0, bg_rgb.1, bg_rgb.2);
+                    InPlaceBox {
+                        rect: blk.bbox,
+                        text: tr.clone(),
+                        bg_rgb,
+                        fg_rgb,
+                    }
+                })
+                .collect();
+            expand_boxes_for_english(&mut boxes, frame_arc.width, frame_arc.height);
+
             let text = out.translations.join("\n");
             let badge = if out.used_fallback {
                 format!("{ocr_name} · {} [Fallback]", out.used_engine)
             } else {
                 format!("{ocr_name} · {}", out.used_engine)
             };
-            emit(ui_tx, wakeup, UiEvent::RegionTranslation { text, badge });
+
+            let snap = CachedSnapshot {
+                target_hwnd,
+                window_rect: region_rect,
+                offset_in_window,
+                boxes,
+                snapshot: frame_arc,
+                badge: badge.clone(),
+            };
+            snapshot_cache.insert(target_hwnd, r_key, frame_hash, snap.clone());
+
+            emit(
+                ui_tx,
+                wakeup,
+                UiEvent::RegionTranslation {
+                    text,
+                    snapshot: snap,
+                    badge,
+                },
+            );
         }
         Err(e) => {
             emit(
                 ui_tx,
                 wakeup,
-                UiEvent::RegionTranslation {
-                    text: format!("[Translation error: {e}]"),
-                    badge: format!("{ocr_name} · Error"),
-                },
+                UiEvent::ErrorNotice(format!("Translation error: {e}")),
             );
         }
     }
 }
 
 async fn handle_scan_window(
+    explicit_hwnd: Option<isize>,
     ocr: Arc<dyn OcrBackend>,
     router: &HybridRouter,
+    snapshot_cache: &mut SnapshotCache,
     ui_tx: &UnboundedSender<UiEvent>,
     wakeup: &Arc<dyn UiWakeup>,
 ) {
     #[cfg(windows)]
     {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::HWND;
+        use crate::capture::bitblt::{
+            find_window_at_point_or_foreground, own_process_id, BitBltCapturer,
+        };
+        use crate::overlay::inplace_overlay::last_external_hwnd;
+
         emit(ui_tx, wakeup, UiEvent::StatusText("Scanning...".into()));
-        let captured = tokio::task::spawn_blocking(|| {
-            crate::capture::bitblt::BitBltCapturer::capture_foreground_window()
+
+        let target_hwnd = match explicit_hwnd {
+            Some(raw) if raw != 0 => HWND(raw as *mut c_void),
+            _ => match find_window_at_point_or_foreground(own_process_id(), last_external_hwnd()) {
+                Some(h) => h,
+                None => {
+                    emit(
+                        ui_tx,
+                        wakeup,
+                        UiEvent::ErrorNotice(
+                            "No target app window found. Click the target app or pick it from [App ▾]."
+                                .into(),
+                        ),
+                    );
+                    return;
+                }
+            },
+        };
+        let target_raw = target_hwnd.0 as isize;
+
+        let captured = tokio::task::spawn_blocking(move || {
+            let mut cap = BitBltCapturer::new();
+            cap.capture_window_strict(HWND(target_raw as *mut c_void))
         })
         .await;
 
-        let (target_hwnd, window_rect, frame) = match captured {
+        let (window_rect, frame) = match captured {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 emit(ui_tx, wakeup, UiEvent::ErrorNotice(format!("Window capture failed: {e}")));
@@ -231,10 +371,24 @@ async fn handle_scan_window(
             }
         };
 
+        let frame_hash = compute_frame_hash(&frame);
+        if let Some(mut cached) = snapshot_cache.lookup(target_raw, 0, frame_hash) {
+            cached.window_rect = window_rect;
+            emit(
+                ui_tx,
+                wakeup,
+                UiEvent::InPlaceTranslation {
+                    snapshot: cached,
+                    badge: "Snapshot Cache".to_string(),
+                },
+            );
+            return;
+        }
+
         let ocr_name = ocr.name();
-        let ocr_clone = ocr.clone();
-        let frame_for_ocr = frame.clone();
-        let lines = match tokio::task::spawn_blocking(move || ocr_clone.recognize(&frame_for_ocr)).await {
+        let frame_arc = Arc::new(frame);
+        let frame_for_ocr = (*frame_arc).clone();
+        let lines = match tokio::task::spawn_blocking(move || ocr.recognize(&frame_for_ocr)).await {
             Ok(Ok(l)) => l,
             Ok(Err(e)) => {
                 emit(ui_tx, wakeup, UiEvent::ErrorNotice(format!("OCR failed: {e}")));
@@ -255,11 +409,11 @@ async fn handle_scan_window(
         let inputs: Vec<String> = blocks.iter().map(|b| b.text.clone()).collect();
         match router.translate_blocks(&inputs).await {
             Ok(out) => {
-                let boxes: Vec<InPlaceBox> = blocks
+                let mut boxes: Vec<InPlaceBox> = blocks
                     .iter()
                     .zip(out.translations.into_iter())
                     .map(|(blk, tr)| {
-                        let bg_rgb = sample_border_bg_color(&frame, blk.bbox);
+                        let bg_rgb = sample_border_bg_color(&frame_arc, blk.bbox);
                         let fg_rgb = contrast_text_color(bg_rgb.0, bg_rgb.1, bg_rgb.2);
                         InPlaceBox {
                             rect: blk.bbox,
@@ -269,15 +423,28 @@ async fn handle_scan_window(
                         }
                     })
                     .collect();
+                expand_boxes_for_english(&mut boxes, frame_arc.width, frame_arc.height);
 
-                let badge = format!("{ocr_name} · {}", out.used_engine);
+                let badge = if out.used_fallback {
+                    format!("{ocr_name} · {} [Fallback]", out.used_engine)
+                } else {
+                    format!("{ocr_name} · {}", out.used_engine)
+                };
+                let snap = CachedSnapshot {
+                    target_hwnd: target_raw,
+                    window_rect,
+                    offset_in_window: (0, 0),
+                    boxes,
+                    snapshot: frame_arc,
+                    badge: badge.clone(),
+                };
+                snapshot_cache.insert(target_raw, 0, frame_hash, snap.clone());
+
                 emit(
                     ui_tx,
                     wakeup,
                     UiEvent::InPlaceTranslation {
-                        target_hwnd,
-                        window_rect,
-                        boxes,
+                        snapshot: snap,
                         badge,
                     },
                 );
@@ -290,7 +457,7 @@ async fn handle_scan_window(
 
     #[cfg(not(windows))]
     {
-        let _ = (ocr, router);
+        let _ = (explicit_hwnd, ocr, router, snapshot_cache);
         emit(
             ui_tx,
             wakeup,
